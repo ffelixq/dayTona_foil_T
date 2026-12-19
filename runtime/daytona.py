@@ -14,28 +14,33 @@ once with a server-side deadline, correlate its records (runtime/monitor.py),
 then delete the sandbox on every exit path and confirm the deletion with
 Daytona before reporting ``cleanup_status: deleted``.
 
-Daytona SDK: tested against the v2 API of ``daytona==2.17.0``
-(``AsyncDaytona().v2``). The API key comes from DAYTONA_API_KEY.
+Daytona SDK: ``daytona[v0-sdk]==2.17.0``. By default the runtime uses the
+classic Daytona API (``AsyncDaytona().v0``, https://app.daytona.io/api), which
+event accounts and networks reach. Setting the SDK's own DAYTONA_V2_API_URL
+selects the newer v2 API (``AsyncDaytona().v2``, https://api.daytona.com)
+instead. The API key comes from DAYTONA_API_KEY.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime
 import os
+import shlex
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from . import monitor
 
 SAMPLES = {"basic": "calculator_a.py", "extra": "calculator_b.py"}
-TESTED_SDK = "daytona==2.17.0"
+TESTED_SDK = "daytona[v0-sdk]==2.17.0"
 HERE = Path(__file__).resolve().parent
 REMOTE_DIR = "/tmp"
 DRIVER = REMOTE_DIR + "/saferun_driver.py"
 
-SANDBOX_IMAGE = None  # Daytona's platform default image. It must provide python3 >= 3.8.
+SANDBOX_IMAGE = None  # v2 only: the platform default image. It must provide python3 >= 3.8.
 SANDBOX_TTL_S = 300
 RUN_DEADLINE_S = 90
 CREATE_WAIT_S = 45
@@ -96,7 +101,8 @@ def _check(sample_id: str, daytona_status: str, limitations: list[str]) -> dict:
         "cleanup_status": "not_applicable",
         "events": [],
         "service_status": {"daytona": daytona_status},
-        "runtime_details": {"sdk": None, "network_policy": None, "timings_ms": {}, "error": None},
+        "runtime_details": {"sdk": None, "api": None, "network_policy": None, "timings_ms": {},
+                            "error": None},
     }
 
 
@@ -117,22 +123,41 @@ async def run(sample_id: str, *, live: bool) -> dict:
         return _check(sample_id, "disabled", ["Live sandbox runs are disabled, so nothing was run."])
     if not os.environ.get("DAYTONA_API_KEY", "").strip():
         return _check(sample_id, "unavailable", ["Daytona is not configured, so nothing was run."])
+    api = "v2" if os.environ.get("DAYTONA_V2_API_URL", "").strip() else "v0"
     try:
         from daytona import AsyncDaytona
-        from daytona.v2 import Resources
     except ImportError:
         return _check(sample_id, "unavailable", ["The Daytona SDK is not installed, so nothing was run."])
 
     try:
         root = AsyncDaytona()
-        resources = Resources(cpu_max=CPU_MAX_CORES, memory_max_mib=MEMORY_MAX_MIB)
     except Exception as error:  # noqa: BLE001 - configuration errors must not leak details
-        check = _check(sample_id, "failed", ["The Daytona client could not start, so nothing was run."])
-        check["runtime_details"]["error"] = _error_info("client", error)
-        return check
+        return _client_failed(sample_id, error)
     async with root:
-        check = await execute(sample_id, root.v2, resources=resources)
+        try:
+            if api == "v2":
+                from daytona.v2 import Resources
+
+                client = root.v2
+                resources = Resources(cpu_max=CPU_MAX_CORES, memory_max_mib=MEMORY_MAX_MIB)
+            else:
+                import daytona.v0 as v0
+
+                client, resources = V0Client(root.v0, v0), None
+        except ImportError:
+            return _check(sample_id, "unavailable", [
+                "The Daytona SDK's v0-sdk extra is not installed, so nothing was run."])
+        except Exception as error:  # noqa: BLE001
+            return _client_failed(sample_id, error)
+        check = await execute(sample_id, client, resources=resources)
     check["runtime_details"]["sdk"] = _sdk_version()
+    check["runtime_details"]["api"] = api
+    return check
+
+
+def _client_failed(sample_id: str, error: BaseException) -> dict:
+    check = _check(sample_id, "failed", ["The Daytona client could not start, so nothing was run."])
+    check["runtime_details"]["error"] = _error_info("client", error)
     return check
 
 
@@ -300,3 +325,72 @@ async def _delete_verified(client: Any, sandbox_id: str) -> str:
     if getattr(sandbox, "state", None) == "destroyed":
         return "deleted"
     return "pending" if requested else "failed"
+
+
+class V0Client:
+    """Adapts the classic Daytona API (``AsyncDaytona().v0``) to the calls execute() makes.
+
+    The sandbox starts from Daytona's default Python snapshot, is ephemeral and
+    has a wall-clock ``ttl_minutes`` lifetime. ``network_block_all`` carries the
+    outbound block. ``image``, ``resources`` and the v2-only wait options are
+    not used by this API.
+    """
+
+    def __init__(self, client: Any, v0: Any) -> None:
+        self._client, self._v0 = client, v0
+
+    async def create(self, image: Any = None, /, *, name: str, labels: dict, lifecycle_policy: dict,
+                     wait_seconds: int, network_policy: dict | None = None, **_v2_only: Any) -> V0Sandbox:
+        params = self._v0.CreateSandboxFromSnapshotParams(
+            name=name, labels=dict(labels), ephemeral=True,
+            ttl_minutes=max(1, lifecycle_policy["timeout_seconds"] // 60),
+            network_block_all=True if network_policy else None)
+        return V0Sandbox(await self._client.create(params, timeout=wait_seconds), self._v0)
+
+    async def get(self, sandbox_id: str) -> V0Sandbox:
+        return V0Sandbox(await self._client.get(sandbox_id), self._v0)
+
+    async def delete(self, sandbox_id: str, *, timeout: float) -> None:
+        sandbox = await self._client.get(sandbox_id)
+        await sandbox.delete(timeout, wait=True)
+
+    async def find_by_name(self, name: str) -> tuple:
+        try:
+            return (await self.get(name),)  # the v0 API looks sandboxes up by id or name
+        except Exception as error:  # noqa: BLE001
+            if _status_code(error) == 404:
+                return ()
+            raise
+
+
+class V0Sandbox:
+    def __init__(self, sandbox: Any, v0: Any) -> None:
+        self._sandbox, self._v0 = sandbox, v0
+        self.fs = SimpleNamespace(write_many=self._write_many)
+
+    @property
+    def id(self) -> str:
+        return self._sandbox.id
+
+    @property
+    def state(self) -> str:
+        state = getattr(self._sandbox, "state", None)
+        return str(getattr(state, "value", state))
+
+    async def wait(self, *, until: str, timeout: float) -> None:
+        await self._sandbox.wait_for_sandbox_start(timeout)
+        await self._sandbox.refresh_data()
+
+    async def get_network_policy(self) -> Any:
+        await self._sandbox.refresh_data()
+        return SimpleNamespace(applied=SimpleNamespace(
+            block_all=getattr(self._sandbox, "network_block_all", None) is True))
+
+    async def exec(self, *, argv: list[str], execution_timeout: int, timeout: float) -> Any:
+        response = await self._sandbox.process.exec(shlex.join(argv), timeout=int(execution_timeout))
+        return SimpleNamespace(stdout=response.result, exit_code=response.exit_code)
+
+    async def _write_many(self, files: dict[str, bytes]) -> Any:
+        await self._sandbox.fs.upload_files(
+            [self._v0.FileUpload(source=content, destination=path) for path, content in files.items()])
+        return SimpleNamespace(errors=())
