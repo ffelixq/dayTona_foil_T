@@ -1,0 +1,18 @@
+# SafeRun Alook handoff
+
+Set up a dedicated review bot in the private SafeRun room. In Alook, open **My Bots**, select the bot, open **Triggers**, and create a **Custom app** trigger. Copy the private Trigger link to the server-only `ALOOK_WEBHOOK_URL` setting. The service accepts the hosted HTTPS bot trigger route on `alook.ai`. Keep the link out of browser configuration, previews, screenshots and logs.
+
+The Custom App trigger accepts a JSON POST and supports a separate optional verification key. If you enable a key in Alook, enter the same value in the server-only `ALOOK_VERIFICATION_KEY` setting. SafeRun sends it through Alook's documented `X-Webhook-Secret` header over HTTPS. Leave the setting blank only for a trigger you verified is configured to use the private link alone. If the workspace requires a different host, gateway or authentication scheme, leave direct sharing disabled until that contract is confirmed and supported. [Alook Custom App setup](https://github.com/alookai/alook/blob/1711f7de412b88a099fd615c43e675a208ccd5a0/src/web/blog/src/usecases/trigger-local-ai-agent-webhook.mdx), [Alook verification implementation](https://github.com/alookai/alook/blob/1711f7de412b88a099fd615c43e675a208ccd5a0/src/api/src/services/bot-webhook-crypto.ts).
+
+Configure the bot to surface the review card only in the private SafeRun room and treat its question as review data. A teammate or the bot can explain a term in plain language or discuss remediation using the cited IDs. Use an authorized report view to inspect those IDs. Keep the bot's permissions limited to this review workflow. If you use `ALOOK_CHANNEL_URL` in the UI, use a trusted room link without an invitation token. Configure the trigger to accept the generic JSON event and leave event or payload filters empty unless you verify that they match the five-field card.
+
+## Preview, confirmation and fallback
+
+- `preview()` prepares the exact five-field card locally. Availability reports configuration readiness. An empty selection uses all evidence IDs from the current report.
+- Questions use plain English and Phase 1 report vocabulary. For example, “What is an outbound socket connection and why does it matter?” or “Which event proves the read, and what remediation should we consider for E2?” Unsupported terms or unsafe text return a rephrase error. Coverage details that cannot be shared safely are withheld in the preview.
+- The API owns user consent, the live flag, recomputing the preview from its stored report, exact preview equality, explicit confirmation, rate limiting and duplicate protection. After those checks, `send()` submits the exact server-built card once. The five-second deadline covers the POST and reading the acknowledgement.
+- For `unavailable` or `failed`, offer **Copy Redacted Review Card** as a manual fallback. Copy the existing preview card and paste it into the private room. For `uncertain`, check the room or trigger history before trying again. **Webhook accepted** confirms acknowledgement only. Verify the separate room post and check Alook for any reply. [Alook webhook acknowledgement implementation](https://github.com/alookai/alook/blob/1711f7de412b88a099fd615c43e675a208ccd5a0/src/api/src/services/webhooks/bot-webhook-ingest.ts).
+
+## Verify the integration
+
+Run `python -m pytest -q tests/test_handoff.py` for mocked HTTP and redaction coverage. Before rehearsal, enable live sharing through the API and use a consented, harmless calculator run. Preview the card, confirm one send and verify the matching card in the intended room as well as the trigger history. Keep the manual fallback available until the account-specific smoke test passes.
