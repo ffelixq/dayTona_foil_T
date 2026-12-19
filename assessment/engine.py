@@ -10,8 +10,10 @@ Order of authority:
 3. Nosana independently audits the upload hypothesis against raw redacted
    events (never Qwen's prose). Its answer is validated and recorded in the
    Nosana Evidence Audit. Evidence rules decide what reaches the verdict.
-4. Qwen words the already-made decision. Every field is checked against the
-   validated facts; factual templates are used on any failure.
+4. The explanation chain words the already-made decision: Qwen Cloud first,
+   Nosana inference as fallback (coordinator's explanation_provider), factual
+   templates last. Every field is checked against the validated facts, and the
+   report records explanation_provider and explanation_attempts honestly.
 
 Models cannot add facts, change the verdict or remove a confirmed observation.
 """
@@ -24,6 +26,7 @@ from typing import Any, Iterable
 import httpx
 
 from . import nosana, qwen
+from ._http import extract_json_object
 
 UPLOAD_CLAIM_ID = "C1"
 UPLOAD_CANDIDATE = "The calculator uploaded your personal files."
@@ -565,9 +568,14 @@ async def assess(
     *,
     live: bool,
     nosana_client: httpx.AsyncClient | None = None,
-    qwen_client: httpx.AsyncClient | None = None,
+    explanation_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Return the flat report for ``check``. Never raises on bad provider output."""
+    """Return the flat report for ``check``. Never raises on bad provider output.
+
+    ``nosana_client`` serves the independent evidence audit only;
+    ``explanation_transport`` serves the explanation chain (Qwen, then Nosana).
+    Both exist for tests; production leaves them None.
+    """
     report = copy.deepcopy(check) if isinstance(check, dict) else {}
     in_status = report.get("service_status") if isinstance(report.get("service_status"), dict) else {}
     daytona = _service(in_status.get("daytona"))
@@ -583,20 +591,22 @@ async def assess(
     audit_entry, nosana_status = await nosana_audit(report, a, live=live, client=nosana_client)
     audit = [audit_entry]
 
+    # Explanation after the audit: Qwen primary, Nosana fallback, template final.
+    # Only the engine's decision payload is sent; the audit reply is not.
     template = template_wording(status, a, findings, reasons, report)
-    wording, source, rejection = template, "template", None
+    rejections: list[str] = []
+
+    def validate(text: str) -> dict[str, str] | None:
+        try:
+            return validate_wording(extract_json_object(text), status=status, a=a, findings=findings)
+        except Exception as exc:  # the transport requires None, never an exception
+            rejections.append(str(exc) if isinstance(exc, ValueError) else "validation error")
+            return None
+
     q = await qwen.explain(
         qwen_decision_payload(report, status, a, findings, template, gaps, audit),
-        live=live, client=qwen_client)
-    qwen_status = q["status"]
-    if qwen_status == "live":
-        try:
-            wording = validate_wording(q["parsed"], status=status, a=a, findings=findings)
-            source = "qwen"
-        except ValueError as exc:
-            rejection = str(exc)
-    elif q.get("error") == "unparseable_explanation":
-        rejection = "no JSON object in reply"
+        validate, live=live, transport=explanation_transport)
+    wording = q["approved"] or template
 
     limitations = [x for x in report.get("limitations", []) if isinstance(x, str)] \
         if isinstance(report.get("limitations"), list) else []
@@ -616,12 +626,14 @@ async def assess(
         "next_step": wording["next_step"],
         "routine_activity": routine_activity(a),
         "expected_vs_observed": expected_vs_observed(report, a),
-        "explanation": {"source": source, "provider_status": q["status"],
-                        "rejection": rejection, "model": q.get("model")},
+        "explanation_provider": q["provider"],
+        "explanation_attempts": q["attempts"],
+        "explanation_rejections": rejections,
+        "explanation_route": q["route"],
         "service_status": {
             "daytona": daytona,
             "nosana": nosana_status,
-            "qwen": qwen_status,
+            "qwen": qwen.service_status(q["attempts"], live=live),
             "alook": _service(in_status.get("alook")) if "alook" in in_status else "disabled",
         },
     })

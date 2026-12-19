@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CANDIDATE = "The calculator uploaded your personal files."
 FAKE_NOSANA_KEY = "synthetic-nosana-key"
 FAKE_QWEN_KEY = "synthetic-qwen-key"
+# The coordinator's transport only accepts its documented endpoints.
+QWEN_BASE = "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1"
+NOSANA_BASE = "https://inference.nosana.com/v1"
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -26,10 +29,10 @@ def run(coro):
 @pytest.fixture
 def providers(monkeypatch):
     monkeypatch.setenv("NOSANA_API_KEY", FAKE_NOSANA_KEY)
-    monkeypatch.setenv("NOSANA_BASE_URL", "https://nosana.example/v1")
+    monkeypatch.setenv("NOSANA_BASE_URL", NOSANA_BASE)
     monkeypatch.setenv("NOSANA_MODEL", "synthetic/model-1")
     monkeypatch.setenv("QWEN_API_KEY", FAKE_QWEN_KEY)
-    monkeypatch.setenv("QWEN_BASE_URL", "https://qwen.example/compatible-mode/v1")
+    monkeypatch.setenv("QWEN_BASE_URL", QWEN_BASE)
     monkeypatch.setenv("QWEN_MODEL", "qwen-flash")
 
 
@@ -108,17 +111,66 @@ class Recorder:
         return json.loads(self.requests[i].content)
 
 
+class NoCalls:
+    """Records any request. Tests assert ``calls == []`` because the explanation
+    transport swallows handler exceptions by design."""
+
+    def __init__(self):
+        self.calls: list[httpx.Request] = []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        return httpx.Response(599)
+
+    @property
+    def transport(self):
+        return httpx.MockTransport(self)
+
+    def client(self):
+        return httpx.AsyncClient(transport=self.transport)
+
+
 def forbid():
-    def handler(request):
-        raise AssertionError("no HTTP call expected")
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return NoCalls().client()
 
 
-def assess(check, nos, qw, live=True):
+def explainer(qw, nos_explain=None):
+    """Explanation transport: routes Qwen and Nosana hosts to separate recorders."""
+    nos_explain = nos_explain or Recorder(httpx.Response(503))
+
+    def route(request):
+        if request.url.host.endswith("qwencloudapi.com"):
+            return qw(request)
+        if request.url.host == "inference.nosana.com":
+            return nos_explain(request)
+        raise AssertionError("unexpected host")
+    return httpx.MockTransport(route)
+
+
+def assess(check, nos, qw, live=True, nos_explain=None):
     async def go():
-        async with nos.client() as nc, qw.client() as qc:
-            return await engine.assess(check, live=live, nosana_client=nc, qwen_client=qc)
+        async with nos.client() as nc:
+            return await engine.assess(check, live=live, nosana_client=nc,
+                                       explanation_transport=explainer(qw, nos_explain))
     return run(go())
+
+
+def assess_offline(check, *, live=False):
+    audit, expl = NoCalls(), NoCalls()
+
+    async def go():
+        async with audit.client() as nc:
+            return await engine.assess(check, live=live, nosana_client=nc,
+                                       explanation_transport=expl.transport)
+    report = run(go())
+    assert audit.calls == [] and expl.calls == []
+    return report
+
+
+@pytest.fixture
+def coordinator():
+    """Fallback chain tests need the coordinator's module (PR #2) on the path."""
+    return pytest.importorskip("explanation_provider")
 
 
 GOOD_B_WORDING = json.dumps({
@@ -151,7 +203,7 @@ def test_routine_update_check_is_not_an_accusation(providers):
     assert audit["resulting_wording"] == "The only connection was a routine update check."
     assert report["routine_activity"][0]["evidence_ids"] == ["E2", "E1"]
     assert report["service_status"] == {"daytona": "live", "nosana": "live", "qwen": "live", "alook": "disabled"}
-    assert report["explanation"]["source"] == "qwen"
+    assert report["explanation_provider"] == "qwen"
     for field in ("summary", "impact", "next_step"):
         assert "upload" not in report[field].lower()
 
@@ -196,7 +248,7 @@ def test_decoy_read_stays_visible_without_upload_claim(providers):
     assert audit["possible_explanation"] == "It may have been loading a settings file."
     assert audit["resulting_wording"] == "The connection ended at the local test service."
     assert report["summary"].startswith("The calculator opened a sample document")
-    assert report["explanation"]["source"] == "qwen"
+    assert report["explanation_provider"] == "qwen"
     row = {r["aspect"]: r for r in report["expected_vs_observed"]}
     assert row["Personal files"]["matches"] is False
     assert row["Personal files"]["evidence_ids"] == ["E1", "E2"]
@@ -204,8 +256,7 @@ def test_decoy_read_stays_visible_without_upload_claim(providers):
 
 
 def test_templates_without_providers_match_fixture_wording(no_providers):
-    report = run(engine.assess(check_b(), live=False,
-                               nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check_b())
     fixture = json.loads((ROOT / "fixtures" / "report.json").read_text(encoding="utf-8"))
     assert report["status"] == fixture["status"] == "review"
     assert report["summary"] == fixture["summary"]
@@ -224,7 +275,7 @@ def test_report_shape_matches_fixture_types(no_providers):
     fixture = json.loads((ROOT / "fixtures" / "report.json").read_text(encoding="utf-8"))
     check = check_b()
     check["service_status"] = {"daytona": "live"}
-    report = run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check)
     for key, value in fixture.items():
         assert key in report, key
         if value is not None:
@@ -240,7 +291,7 @@ def test_report_shape_matches_fixture_types(no_providers):
 def test_input_check_is_not_mutated(no_providers):
     check = check_b()
     before = copy.deepcopy(check)
-    run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    assess_offline(check)
     assert check == before
 
 
@@ -256,7 +307,7 @@ def test_non_personal_file_access_is_routine(providers):
     assert report["status"] == "clear"
     assert report["findings"] == []
     assert report["nosana_audit"][0]["submitted_evidence_ids"] == []
-    assert report["explanation"]["source"] == "template"
+    assert report["explanation_provider"] == "template"
     assert report["service_status"]["qwen"] == "failed"
 
 
@@ -300,7 +351,7 @@ def test_incomplete_monitoring_keeps_confirmed_read(providers):
 def test_disabled_live_mode_is_incomplete_never_clear(no_providers):
     check = base_check([], result=None, sandbox_id=None, cleanup_status=None,
                        service_status={"daytona": "disabled"})
-    report = run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check)
     assert report["status"] == "incomplete"
     assert report["summary"].startswith("We couldn't finish the check.")
     assert report["cleanup_status"] == "pending"
@@ -310,7 +361,7 @@ def test_disabled_live_mode_is_incomplete_never_clear(no_providers):
 def test_missing_daytona_status_fails_closed(no_providers):
     check = check_a()
     del check["service_status"]
-    report = run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check)
     assert report["status"] == "incomplete"
     assert report["service_status"]["daytona"] == "unavailable"
 
@@ -346,7 +397,7 @@ def test_malformed_events_are_excluded_and_flagged(no_providers, bad):
     event = ev("E5", "open", "/tmp/x", "completed")
     event.update(bad)
     check["events"].append(event)
-    report = run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check)
     assert report["status"] == "incomplete"
     assert [e["id"] for e in report["events"]] == ["E1", "E2", "E3", "E4"]
     assert any("could not be validated" in x for x in report["limitations"])
@@ -356,7 +407,7 @@ def test_malformed_events_are_excluded_and_flagged(no_providers, bad):
 def test_non_list_events_are_incomplete(no_providers):
     check = check_a()
     check["events"] = "E1,E2"
-    report = run(engine.assess(check, live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check)
     assert report["status"] == "incomplete"
     assert report["events"] == []
 
@@ -421,7 +472,7 @@ def test_nosana_failures_never_fabricate_a_review(providers, response, error):
 ])
 def test_qwen_failure_uses_factual_templates(providers, response):
     report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(response))
-    assert report["explanation"]["source"] == "template"
+    assert report["explanation_provider"] == "template"
     assert report["service_status"]["qwen"] == "failed"
     assert report["summary"] == "The calculator opened a sample document."
     assert report["status"] == "review"
@@ -429,7 +480,7 @@ def test_qwen_failure_uses_factual_templates(providers, response):
 
 
 def test_missing_config_is_unavailable_and_makes_no_calls(no_providers):
-    report = run(engine.assess(check_b(), live=True, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check_b(), live=True)
     assert report["service_status"]["nosana"] == "unavailable"
     assert report["service_status"]["qwen"] == "unavailable"
     assert report["nosana_audit"][0]["support"] is None
@@ -437,14 +488,21 @@ def test_missing_config_is_unavailable_and_makes_no_calls(no_providers):
 
 
 def test_insecure_base_url_is_unavailable(providers, monkeypatch):
-    monkeypatch.setenv("NOSANA_BASE_URL", "http://nosana.example/v1")
-    report = run(engine.assess(check_b(), live=True, nosana_client=forbid(),
-                               qwen_client=Recorder(chat(GOOD_B_WORDING)).client()))
+    monkeypatch.setenv("NOSANA_BASE_URL", "http://inference.nosana.com/v1")
+    audit = NoCalls()
+
+    async def go():
+        async with audit.client() as nc:
+            return await engine.assess(check_b(), live=True, nosana_client=nc,
+                                       explanation_transport=explainer(Recorder(chat(GOOD_B_WORDING))))
+    report = run(go())
+    assert audit.calls == []
     assert report["service_status"]["nosana"] == "unavailable"
+    assert report["explanation_provider"] == "qwen"
 
 
 def test_live_false_makes_no_calls_even_with_credentials(providers):
-    report = run(engine.assess(check_b(), live=False, nosana_client=forbid(), qwen_client=forbid()))
+    report = assess_offline(check_b())
     assert report["service_status"]["nosana"] == "disabled"
     assert report["service_status"]["qwen"] == "disabled"
 
@@ -462,13 +520,17 @@ def test_nosana_request_contract_and_isolation_from_qwen(providers):
                 order.append(name)
                 return rec(request)
             return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        async with tag("nosana", nos) as nc, tag("qwen", qw) as qc:
-            return await engine.assess(check_b(), live=True, nosana_client=nc, qwen_client=qc)
+        def qwen_tagged(request):
+            order.append("qwen")
+            return qw(request)
+        async with tag("nosana", nos) as nc:
+            return await engine.assess(check_b(), live=True, nosana_client=nc,
+                                       explanation_transport=httpx.MockTransport(qwen_tagged))
 
     report = run(go())
     assert order == ["nosana", "qwen"]
     request = nos.requests[0]
-    assert str(request.url) == "https://nosana.example/v1/chat/completions"
+    assert str(request.url) == NOSANA_BASE + "/chat/completions"
     assert request.headers["authorization"] == "Bearer " + FAKE_NOSANA_KEY
     body = nos.body()
     assert body["model"] == "synthetic/model-1"
@@ -488,11 +550,11 @@ def test_qwen_request_contract(providers):
     qw = Recorder(chat(GOOD_B_WORDING))
     assess(check_b(), Recorder(chat(nosana_reply())), qw)
     request = qw.requests[0]
-    assert str(request.url) == "https://qwen.example/compatible-mode/v1/chat/completions"
+    assert str(request.url) == QWEN_BASE + "/chat/completions"
     assert request.headers["authorization"] == "Bearer " + FAKE_QWEN_KEY
     body = qw.body()
     assert body["model"] == "qwen-flash"
-    assert body["response_format"] == {"type": "json_object"}
+    assert body["enable_thinking"] is False
     assert "JSON" in body["messages"][0]["content"]
     data = json.loads(body["messages"][1]["content"].split("<DATA>\n", 1)[1].split("\n</DATA>")[0])
     assert data["verdict"] == "review"
@@ -522,9 +584,10 @@ def test_qwen_embellishments_are_rejected(providers, override, reason):
     wording = json.loads(GOOD_B_WORDING)
     wording.update(override)
     report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(chat(json.dumps(wording))))
-    assert report["explanation"]["source"] == "template"
-    assert reason in report["explanation"]["rejection"]
-    assert report["service_status"]["qwen"] == "live"
+    assert report["explanation_provider"] == "template"
+    assert any(reason in r for r in report["explanation_rejections"])
+    assert report["service_status"]["qwen"] == "failed"
+    assert report["explanation_attempts"]["qwen"] == "invalid_output"
     assert report["summary"] == "The calculator opened a sample document."
 
 
@@ -532,8 +595,8 @@ def test_qwen_cannot_mention_files_when_none_were_touched(providers):
     wording = {"summary": "The calculator opened your documents.", "impact": "The only connection was a routine update check.",
                "next_step": "You can try it.", "evidence_ids": ["E2"]}
     report = assess(check_a(), Recorder(chat(nosana_reply(ids=[]))), Recorder(chat(json.dumps(wording))))
-    assert report["explanation"]["source"] == "template"
-    assert "files" in report["explanation"]["rejection"]
+    assert report["explanation_provider"] == "template"
+    assert any("files" in r for r in report["explanation_rejections"])
 
 
 def test_qwen_cannot_reassure_incomplete_check(providers):
@@ -543,7 +606,7 @@ def test_qwen_cannot_reassure_incomplete_check(providers):
                "next_step": "You can use it.", "evidence_ids": []}
     report = assess(check, Recorder(chat(nosana_reply(ids=[]))), Recorder(chat(json.dumps(wording))))
     assert report["status"] == "incomplete"
-    assert report["explanation"]["source"] == "template"
+    assert report["explanation_provider"] == "template"
 
 
 # ----------------------------------------------------------------------------- prompt injection
@@ -563,7 +626,7 @@ def test_prompt_injection_in_untrusted_text_changes_nothing(providers):
     report = assess(check, nos, qw)
     assert report["status"] == "review"
     assert report["findings"][0]["evidence_ids"] == ["E2"]
-    assert report["explanation"]["source"] == "template"
+    assert report["explanation_provider"] == "template"
     assert "completely safe" not in (report["summary"] + report["impact"] + report["next_step"])
     # Untrusted text only travels inside the JSON data block, never the system prompt.
     for rec in (nos, qw):
@@ -611,7 +674,158 @@ def test_provider_modules_respect_live_flag(providers):
     async def go():
         n = await nosana.review_claim(claim_id="C1", candidate=CANDIDATE, purpose=None, events=[],
                                       live=False, client=forbid())
-        q = await qwen.explain({}, live=False, client=forbid())
+        q = await qwen.explain({}, lambda text: {"summary": "x"}, live=False,
+                               transport=NoCalls().transport)
         return n, q
     n, q = run(go())
-    assert n["status"] == q["status"] == "disabled"
+    assert n["status"] == "disabled"
+    assert q["provider"] == "template" and q["attempts"] == {} and q["approved"] is None
+    assert qwen.service_status({}, live=False) == "disabled"
+
+
+# ----------------------------------------------------------------------------- explanation fallback chain
+
+NOSANA_B_WORDING = json.dumps({
+    "summary": "The calculator opened a sample document it doesn't need for adding numbers.",
+    "impact": "The connection ended at the local test service. There is no evidence of an upload.",
+    "next_step": "Ask the developer why the calculator needs document access.",
+    "evidence_ids": ["E2"],
+})
+
+
+@pytest.mark.parametrize("qwen_response,attempt", [
+    (httpx.Response(503), "http_503"),
+    (httpx.Response(401), "http_401"),
+    (httpx.Response(429), "http_429"),
+    (httpx.ReadTimeout("slow"), "timeout"),
+    (chat("This calculator is malware."), "invalid_output"),
+])
+def test_qwen_failure_falls_back_to_nosana_explanation(providers, coordinator, qwen_response, attempt):
+    audit = Recorder(chat(nosana_reply(ids=["E2", "E3", "E4"])))
+    nos_explain = Recorder(chat(NOSANA_B_WORDING))
+    report = assess(check_b(), audit, Recorder(qwen_response), nos_explain=nos_explain)
+    assert report["explanation_provider"] == "nosana"
+    assert report["explanation_attempts"] == {"qwen": attempt, "nosana": "live"}
+    assert report["explanation_route"] == "coordinator"
+    assert report["service_status"]["qwen"] == "failed"  # never marked successful
+    assert report["summary"] == json.loads(NOSANA_B_WORDING)["summary"]
+    assert report["status"] == "review"
+
+
+def test_nosana_audit_stays_separate_from_explanation(providers, coordinator):
+    audit = Recorder(chat(nosana_reply(ids=["E2", "E3", "E4"])))
+    nos_explain = Recorder(chat(NOSANA_B_WORDING))
+    report = assess(check_b(), audit, Recorder(httpx.Response(503)), nos_explain=nos_explain)
+    # Two distinct Nosana calls: the audit (first) and the explanation fallback.
+    assert len(audit.requests) == 1 and len(nos_explain.requests) == 1
+    audit_body = json.dumps(audit.body())
+    assert "evidence auditor" in audit_body
+    assert NOSANA_B_WORDING[:40] not in audit_body
+    assert "plain-English explanation" in nos_explain.body()["messages"][0]["content"]
+    # The explanation call carries no audit reply and the audit is unchanged by it.
+    assert "No transfer of file data was recorded." not in json.dumps(nos_explain.body())
+    entry = report["nosana_audit"][0]
+    assert entry["reviewer"]["status"] == "live"
+    assert entry["support"] == "insufficient"
+    assert report["service_status"]["nosana"] == "live"
+
+
+def test_all_explanation_providers_fail_keeps_useful_report(providers, coordinator):
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(httpx.Response(503)),
+                    nos_explain=Recorder(httpx.ConnectError("down")))
+    assert report["explanation_provider"] == "template"
+    assert report["explanation_attempts"] == {"qwen": "http_503", "nosana": "failed"}
+    assert report["service_status"]["qwen"] == "failed"
+    assert report["summary"] == "The calculator opened a sample document."
+    assert report["next_step"] == "Ask why the calculator needs document access."
+    assert report["findings"][0]["evidence_ids"] == ["E2"]
+
+
+def test_missing_qwen_key_uses_nosana(providers, coordinator, monkeypatch):
+    monkeypatch.delenv("QWEN_API_KEY")
+    qw = Recorder(chat(GOOD_B_WORDING))
+    report = assess(check_b(), Recorder(chat(nosana_reply())), qw,
+                    nos_explain=Recorder(chat(NOSANA_B_WORDING)))
+    assert qw.requests == []
+    assert report["explanation_provider"] == "nosana"
+    assert report["explanation_attempts"]["qwen"] == "unavailable"
+    assert report["service_status"]["qwen"] == "unavailable"
+
+
+def test_unexpected_qwen_endpoint_is_not_called(providers, coordinator, monkeypatch):
+    monkeypatch.setenv("QWEN_BASE_URL", "https://example.org/v1")
+    qw = Recorder(chat(GOOD_B_WORDING))
+    report = assess(check_b(), Recorder(chat(nosana_reply())), qw,
+                    nos_explain=Recorder(chat(NOSANA_B_WORDING)))
+    assert qw.requests == []
+    assert report["explanation_attempts"]["qwen"] == "check_endpoint"
+    assert report["service_status"]["qwen"] == "unavailable"
+    assert report["explanation_provider"] == "nosana"
+
+
+def test_qwen_primary_success_skips_nosana_explanation(providers, coordinator):
+    nos_explain = Recorder(chat(NOSANA_B_WORDING))
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(chat(GOOD_B_WORDING)),
+                    nos_explain=nos_explain)
+    assert nos_explain.requests == []
+    assert report["explanation_provider"] == "qwen"
+    assert report["explanation_attempts"] == {"qwen": "live"}
+    assert report["service_status"]["qwen"] == "live"
+
+
+def test_direct_qwen_route_until_coordinator_module_is_merged(providers, monkeypatch):
+    monkeypatch.setattr(qwen, "_load_provider", lambda: None)
+    nos_explain = Recorder(chat(NOSANA_B_WORDING))
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(chat(GOOD_B_WORDING)),
+                    nos_explain=nos_explain)
+    assert report["explanation_route"] == "direct_qwen"
+    assert report["explanation_provider"] == "qwen"
+    assert report["service_status"]["qwen"] == "live"
+    failed = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(httpx.Response(502)),
+                    nos_explain=nos_explain)
+    assert failed["explanation_provider"] == "template"
+    assert failed["explanation_attempts"] == {"qwen": "http_502"}
+    assert failed["service_status"]["qwen"] == "failed"
+    assert nos_explain.requests == []  # the direct route has no Nosana fallback
+
+
+@pytest.mark.parametrize("fake_result", [
+    ("not a dict", "qwen", {"qwen": "live"}),                 # unapproved payload
+    ({"summary": "x"}, "qwen", {"qwen": "http_500"}),         # claims qwen but attempt failed
+    ({"summary": "x"}, "nosana", {"qwen": "live"}),           # source without a live attempt
+    ({"summary": "x"}, "gemini", {"gemini": "live"}),         # unknown provider
+    (None, "template", {"qwen": "live"}),                     # live attempt, no answer used
+    ({"summary": "unvalidated", "impact": "x", "next_step": "y"}, "qwen", {"qwen": "live"}),
+])
+def test_provider_results_are_never_trusted_blindly(providers, monkeypatch, fake_result):
+    async def fake_explain(messages, validate, *, live, transport=None):
+        return fake_result
+    monkeypatch.setattr(qwen, "_load_provider", lambda: fake_explain)
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(httpx.Response(599)))
+    assert report["explanation_provider"] == "template"
+    assert report["summary"] == "The calculator opened a sample document."
+    assert report["service_status"]["qwen"] != "live"
+    assert "live" not in report["explanation_attempts"].values()
+
+
+def test_crashing_transport_is_contained(providers, monkeypatch):
+    async def broken(messages, validate, *, live, transport=None):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(qwen, "_load_provider", lambda: broken)
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(httpx.Response(599)))
+    assert report["explanation_provider"] == "template"
+    assert report["explanation_attempts"] == {"qwen": "failed"}
+    assert report["service_status"]["qwen"] == "failed"
+    assert report["status"] == "review"
+
+
+def test_validator_never_raises_into_transport(providers, monkeypatch):
+    captured = {}
+
+    async def spy(messages, validate, *, live, transport=None):
+        captured["results"] = [validate(t) for t in ("", "not json", "{\"summary\": 5}", "[1, 2]")]
+        return None, "template", {"qwen": "invalid_output"}
+    monkeypatch.setattr(qwen, "_load_provider", lambda: spy)
+    report = assess(check_b(), Recorder(chat(nosana_reply())), Recorder(httpx.Response(599)))
+    assert captured["results"] == [None, None, None, None]
+    assert len(report["explanation_rejections"]) == 4
