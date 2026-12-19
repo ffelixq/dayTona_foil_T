@@ -1503,33 +1503,28 @@ body {
 }
 
 .service-pill[data-service-state="live"] {
-  background: var(--tone-clear-bg);
-  border-color: var(--tone-clear-border);
-  color: var(--tone-clear-ink);
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
 }
 
 .service-pill[data-service-state="live"] .service-dot {
   background: #1b7f5d;
 }
 
-.service-pill[data-service-state="failed"] {
-  background: var(--tone-avoid-bg);
-  border-color: var(--tone-avoid-border);
-  color: var(--tone-avoid-ink);
+/* Keep infrastructure availability visually neutral and separate from security verdicts */
+.service-pill[data-service-state="failed"],
+.service-pill[data-service-state="unavailable"],
+.service-pill[data-service-state="disabled"] {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--ink-secondary);
 }
 
-.service-pill[data-service-state="failed"] .service-dot {
-  background: var(--tone-avoid-ink);
-}
-
-.service-pill[data-service-state="unavailable"] {
-  background: var(--tone-review-bg);
-  border-color: var(--tone-review-border);
-  color: var(--tone-review-ink);
-}
-
-.service-pill[data-service-state="unavailable"] .service-dot {
-  background: #b56c0d;
+.service-pill[data-service-state="failed"] .service-dot,
+.service-pill[data-service-state="unavailable"] .service-dot,
+.service-pill[data-service-state="disabled"] .service-dot {
+  background: var(--ink-tertiary);
 }
 
 /* ==========================================================================

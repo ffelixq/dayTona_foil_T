@@ -60,8 +60,14 @@
   const SERVICE_DISPLAY_NAMES = {
     daytona: "Daytona",
     nosana: "Nosana",
-    qwen: "Qwen",
+    qwen: "Qwen Cloud",
     alook: "Alook",
+  };
+
+  const EXPLANATION_PROVIDER_LABELS = {
+    qwen: "Qwen Cloud (qwen)",
+    nosana: "Nosana (nosana)",
+    template: "Factual template (template)",
   };
 
   const ACTION_LABELS = {
@@ -967,12 +973,15 @@
 
     // Run metadata grid
     clearChildren(el.runMetadataGrid);
+    const providerKey = typeof report.explanation_provider === "string" ? report.explanation_provider : "";
+    const providerDisplay = EXPLANATION_PROVIDER_LABELS[providerKey] || providerKey || "Not reported";
     const metaPairs = [
       ["Check ID", report.id || "Unknown", true],
       ["Mode", report.mode || "Unknown", true],
       ["Sample ID", report.sample_id || "Unknown", true],
       ["Expected purpose", report.purpose || "Not specified", false],
       ["Tested action", report.tested_action || "Unknown", true],
+      ["Explanation provider", providerDisplay, false],
       ["Cleanup status", CLEANUP_LABELS[report.cleanup_status] || report.cleanup_status || "Unknown", false],
     ];
     metaPairs.forEach(function (pair) {
