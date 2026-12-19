@@ -24,6 +24,7 @@ _EVENT_KEYS = {
 }
 _ASSESSMENT_FIELDS = {
     "verdict_label", "routine_activity", "expected_vs_observed", "explanation",
+    "explanation_provider", "explanation_attempts",
 }
 _SHARE_MESSAGES = {
     "accepted": "Webhook accepted",
@@ -91,7 +92,7 @@ class Settings:
     max_pending: int = 8
     concurrent_checks: int = 2
     runtime_deadline: float = 140
-    assessment_deadline: float = 15
+    assessment_deadline: float = 25  # 15s audit + two 4s explanation attempts + overhead
     send_deadline: float = 6
     shutdown_grace: float = 20
     max_sends_per_report: int = 8
