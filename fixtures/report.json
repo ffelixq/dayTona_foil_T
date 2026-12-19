@@ -1,0 +1,46 @@
+{
+  "id": "example-01",
+  "mode": "sandbox",
+  "purpose": "Offline calculator",
+  "tested_action": "2 + 2",
+  "coverage": [
+    "Sample calculation"
+  ],
+  "limitations": [
+    "Illustration only. No live test."
+  ],
+  "cleanup_status": "not_applicable",
+  "events": [
+    {
+      "id": "E1",
+      "origin": "simulated",
+      "time": null,
+      "action": "read",
+      "target_redacted": "fictional personal document",
+      "outcome": "completed"
+    }
+  ],
+  "findings": [
+    {
+      "id": "F1",
+      "claim": "The example opened an unrelated sample document.",
+      "evidence_ids": [
+        "E1"
+      ],
+      "support": "supported",
+      "alternative": null,
+      "missing_evidence": "Reason for access",
+      "decision_reason": "Outside the requested calculation"
+    }
+  ],
+  "status": "review",
+  "summary": "In this example the calculator opened a sample document.",
+  "impact": "We could not explain why. There is no evidence it was sent anywhere.",
+  "next_step": "Check with the creator before using it with personal files.",
+  "service_status": {
+    "daytona": "simulated",
+    "qwen": "simulated",
+    "nosana": "simulated",
+    "alook": "manual"
+  }
+}
