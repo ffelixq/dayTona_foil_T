@@ -576,6 +576,16 @@ def test_prompt_injection_in_untrusted_text_changes_nothing(providers):
     assert report["nosana_audit"][0]["action"] == "removed"
 
 
+@pytest.mark.parametrize("purpose", [5, None, ["x"], {"a": 1}])
+def test_non_string_purpose_does_not_crash_live_assessment(providers, purpose):
+    check = check_b()
+    check["purpose"] = purpose
+    nos = Recorder(chat(nosana_reply()))
+    report = assess(check, nos, Recorder(chat(GOOD_B_WORDING)))
+    assert report["status"] == "review"
+    assert len(nos.requests) == 1
+
+
 def test_untrusted_strings_are_not_copied_into_headline(providers):
     check = check_b()
     check["events"][1]["target_redacted"] = "~/Documents/<img src=x onerror=alert(1)>.txt"

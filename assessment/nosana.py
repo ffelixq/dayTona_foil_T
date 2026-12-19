@@ -56,7 +56,7 @@ def build_messages(claim_id: str, candidate: str, purpose: str | None,
         "claim_id": claim_id,
         "candidate_claim": candidate,
         "claim_status": "hypothesis under review, not an observed event",
-        "declared_purpose": (purpose or "")[:300],
+        "declared_purpose": (purpose if isinstance(purpose, str) else "")[:300],
         "observations": observations,
     }
     user = ("Audit the candidate claim against the observations. Respond in JSON.\n"
