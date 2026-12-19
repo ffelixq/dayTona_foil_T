@@ -512,3 +512,138 @@ def test_calls_match_installed_sdk_signatures():
     inspect.signature(V2Client.delete).bind(None, "sbx", timeout=rt.DELETE_TIMEOUT_S)
     inspect.signature(V2Client.get).bind(None, "sbx")
     inspect.signature(V2Client.find_by_name).bind(None, "saferun-extra-x")
+
+
+# ---------------------------------------------------------------- classic API (v0) adapter
+
+FAKE_V0 = SimpleNamespace(CreateSandboxFromSnapshotParams=lambda **kw: SimpleNamespace(**kw),
+                          FileUpload=lambda **kw: SimpleNamespace(**kw))
+
+
+class FakeV0Sandbox:
+    def __init__(self, client, sandbox_id, name):
+        self.client, self.id, self.name, self.state = client, sandbox_id, name, "started"
+        self.network_block_all = client.block_all
+        self.process = SimpleNamespace(exec=self._exec)
+        self.fs = SimpleNamespace(upload_files=self._upload)
+
+    async def _exec(self, command, timeout=None):
+        self.client.commands.append((command, timeout))
+        return SimpleNamespace(result=self.client.stdout, exit_code=0)
+
+    async def _upload(self, files):
+        self.client.uploads = {f.destination: f.source for f in files}
+
+    async def wait_for_sandbox_start(self, timeout=60):
+        pass
+
+    async def refresh_data(self):
+        pass
+
+    async def delete(self, timeout=60, wait=False):
+        self.client.deleted.append((self.id, wait))
+        del self.client.sandboxes[self.id]
+
+
+class FakeV0Client:
+    """Duck-typed stand-in for AsyncDaytona().v0."""
+
+    def __init__(self, create_errors=(), block_all=True, stdout=None):
+        self.create_errors, self.block_all = list(create_errors), block_all
+        self.stdout = stdout or driver_stdout(fixture_summary("extra"))
+        self.params, self.commands, self.deleted, self.uploads, self.sandboxes = [], [], [], {}, {}
+
+    async def create(self, params, timeout=60):
+        self.params.append(params)
+        if self.create_errors:
+            raise self.create_errors.pop(0)
+        sandbox = FakeV0Sandbox(self, "v0-sbx-%d" % len(self.params), params.name)
+        self.sandboxes[sandbox.id] = sandbox
+        return sandbox
+
+    async def get(self, id_or_name):
+        for sandbox in self.sandboxes.values():
+            if id_or_name in (sandbox.id, sandbox.name):
+                return sandbox
+        raise FakeError(404, "NOT_FOUND")
+
+
+def test_v0_adapter_full_run():
+    fake = FakeV0Client()
+    check = execute(rt.V0Client(fake, FAKE_V0))
+    assert check["service_status"]["daytona"] == "live" and check["cleanup_status"] == "deleted"
+    assert check["sandbox_id"] == "v0-sbx-1" and fake.deleted == [("v0-sbx-1", True)]
+    params = fake.params[0]
+    assert params.network_block_all is True and params.ephemeral is True
+    assert params.ttl_minutes == rt.SANDBOX_TTL_S // 60 and params.name.startswith("saferun-extra-")
+    assert fake.commands == [("python3 -I -B /tmp/saferun_driver.py calculator_b.py", rt.EXEC_TIMEOUT_S)]
+    assert set(fake.uploads) == {"/tmp/saferun_driver.py", "/tmp/saferun_wrapper.py",
+                                 "/tmp/saferun_services.py", "/tmp/calculator_b.py"}
+    assert check["runtime_details"]["network_policy"] == "block_all_applied"
+    assert [e["action"] for e in check["events"]][-1] == "intercept"
+
+
+def test_v0_adapter_policy_fallback_and_unconfirmed_block():
+    refusal = FakeError(400, "BAD_REQUEST", "network_block_all is not allowed for this organization")
+    fake = FakeV0Client(create_errors=[refusal], block_all=None)
+    check = execute(rt.V0Client(fake, FAKE_V0))
+    assert fake.params[0].network_block_all is True and fake.params[1].network_block_all is None
+    assert check["runtime_details"]["network_policy"] == "unavailable"
+    check = execute(rt.V0Client(FakeV0Client(block_all=False), FAKE_V0))
+    assert check["runtime_details"]["network_policy"] == "not_confirmed"
+
+
+def test_v0_adapter_connection_failure_searches_by_name():
+    fake = FakeV0Client(create_errors=[FakeError(None, None, "connect timeout")])
+    check = execute(rt.V0Client(fake, FAKE_V0))
+    assert check["service_status"]["daytona"] == "failed"
+    assert check["cleanup_status"] == "pending" and fake.deleted == []
+
+
+def test_run_uses_v2_only_when_its_url_is_set(monkeypatch):
+    calls = []
+
+    async def fake_execute(sample_id, client, **kwargs):
+        calls.append(type(client).__name__)
+        return rt._check(sample_id, "live", [])
+
+    pytest.importorskip("daytona")
+    monkeypatch.setenv("DAYTONA_API_KEY", "dtn_test_only_not_a_real_key")
+    monkeypatch.delenv("DAYTONA_V2_API_URL", raising=False)
+    monkeypatch.setattr(rt, "execute", fake_execute)
+    check = asyncio.run(rt.run("basic", live=True))
+    if check["service_status"]["daytona"] == "unavailable":  # v0-sdk extra not installed
+        assert "v0-sdk" in check["limitations"][0]
+    else:
+        assert calls == ["V0Client"] and check["runtime_details"]["api"] == "v0"
+    monkeypatch.setenv("DAYTONA_V2_API_URL", "https://api.daytona.com")
+    check = asyncio.run(rt.run("basic", live=True))
+    assert calls[-1] != "V0Client" and check["runtime_details"]["api"] == "v2"
+
+
+def test_v0_calls_match_installed_sdk_signatures():
+    """Bind every v0 call the adapter makes to the installed SDK and build its real params model."""
+    import inspect
+
+    pytest.importorskip("daytona")
+    try:
+        import daytona.v0 as v0
+        from daytona.v0._async.daytona import AsyncDaytona as V0Client
+        from daytona.v0._async.filesystem import AsyncFileSystem
+        from daytona.v0._async.process import AsyncProcess
+        v0.CreateSandboxFromSnapshotParams  # noqa: B018 - resolves the lazy export
+    except ImportError:
+        pytest.skip("daytona v0-sdk extra not installed")
+
+    fake = FakeV0Client()
+    execute(rt.V0Client(fake, v0))  # real params model and FileUpload, fake transport
+    params = fake.params[0]
+    assert isinstance(params, v0.CreateSandboxFromSnapshotParams) and params.network_block_all is True
+    inspect.signature(V0Client.create).bind(None, params, timeout=rt.CREATE_WAIT_S)
+    inspect.signature(V0Client.get).bind(None, "v0-sbx-1")
+    inspect.signature(v0.AsyncSandbox.delete).bind(None, rt.DELETE_TIMEOUT_S, wait=True)
+    inspect.signature(v0.AsyncSandbox.wait_for_sandbox_start).bind(None, rt.CREATE_WAIT_S)
+    inspect.signature(v0.AsyncSandbox.refresh_data).bind(None)
+    inspect.signature(AsyncProcess.exec).bind(None, fake.commands[0][0], timeout=rt.EXEC_TIMEOUT_S)
+    inspect.signature(AsyncFileSystem.upload_files).bind(
+        None, [v0.FileUpload(source=b"x", destination="/tmp/x")])
