@@ -181,7 +181,8 @@ def promise_table(events: list[dict], promise: dict, reads: list[dict], outbound
                                                        if promise.get("expected_hosts") else ""),
                     "unknown": "Doesn't say"}[network if network in ("none", "local", "internet") else "unknown"]
     did_network = ("Tried to contact " + ", ".join(hosts[:4])) if hosts else "No unexpected connections"
-    deletes = [e for e in events if e["kind"] == "file_delete" and e.get("ok")]
+    deletes = [e for e in events if e["kind"] == "file_delete" and e.get("ok")
+               and (e.get("bait") or e.get("sensitive") or str(e.get("target", "")).startswith("~/"))]
     return [
         {"aspect": "Internet", "promised": said_network, "observed": did_network,
          "match": not hosts or network == "internet"},

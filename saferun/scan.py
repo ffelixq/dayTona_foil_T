@@ -1,0 +1,457 @@
+"""The SafeRun pipeline: fetch, plant bait, install and run under watch, decide, explain.
+
+It drives a sandbox through ``Box`` (a Daytona sandbox in production, a local
+temp folder in tests) and reports progress through ``emit`` as it goes, so the
+web page can show a live feed:
+
+    {"type": "stage", "stage": "install", "state": "running" | "done" | "failed", "note": "..."}
+    {"type": "event", "event": {...}}          # one observation, see saferun.trace
+    {"type": "preview", "url": "...", "port": 3000}
+    {"type": "promise", "promise": {...}}
+    {"type": "verdict", "report": {...}}
+
+Network plan (fail closed):
+1. ``registries``: download the project and its dependencies with install
+   scripts switched off. Nothing from the project runs yet.
+2. ``blocked``: plant bait, start the egress trap, then run install scripts
+   and the app under strace.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import shlex
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Protocol
+
+from . import trace as tracing
+from .analyst import Analyst
+from .bait import BaitKit, make_kit
+from .intake import Target
+from .verdict import decide
+
+INBOX = Path(__file__).resolve().parent / "inbox"
+WORK = "/tmp/saferun"
+PROXY_PORT = 8899
+POLL_S = 1.0
+RUN_LIMIT_S = 300
+CLI_LIMIT_S = 40
+INSTALL_LIMIT_S = 240
+
+Emit = Callable[[dict], Awaitable[None]]
+
+
+class Box(Protocol):
+    id: str
+
+    async def exec(self, command: str, *, cwd: str | None = None, env: dict | None = None, timeout: int = 120) -> Any: ...
+    async def upload(self, files: dict[str, bytes]) -> None: ...
+    async def start_background(self, command: str, *, session: str | None = None) -> tuple[str, str]: ...
+    async def set_network(self, mode: str) -> None: ...
+    async def preview_url(self, port: int, seconds: int = 3600) -> str: ...
+
+
+@dataclass
+class Session:
+    box: Box
+    target: Target
+    emit: Emit
+    analyst: Analyst
+    home: str = ""
+    project: str = ""
+    kit: BaitKit | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    events: list[dict] = field(default_factory=list)
+    transparent: bool = False
+    proxy_offset: int = 0
+    proxy_id: int = 1
+    notes: list[str] = field(default_factory=list)
+    timings: dict[str, float] = field(default_factory=dict)
+    readme: str = ""
+    manifests: str = ""
+    listing: str = ""
+    allow_transparent: bool = True
+    wrapped: set = field(default_factory=set)
+
+    def env_prefix(self) -> str:
+        return "env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in self.env.items())
+
+    async def background(self, command: str, log: str, done: str, out: str) -> None:
+        """Run command under strace in the background; touch ``done`` when it exits."""
+        traced = tracing.strace_command(command, log, cwd=self.project)
+        self.wrapped.add(("bash -c " + command)[:400])
+        await self.sh(f"rm -f {done} {log}")
+        await self.box.start_background(
+            f"{self.env_prefix()} bash -c {shlex.quote(traced)} > {out} 2>&1; touch {done}")
+
+    async def stage(self, stage: str, state: str, note: str = "") -> None:
+        await self.emit({"type": "stage", "stage": stage, "state": state, "note": note})
+
+    async def sh(self, command: str, *, timeout: int = 120, cwd: str | None = None, env: dict | None = None):
+        return await self.box.exec(command, cwd=cwd, env=env, timeout=timeout)
+
+
+# ---------------------------------------------------------------------- setup
+
+async def prepare(s: Session) -> None:
+    s.home = (await s.sh('printf %s "$HOME"')).output.strip() or "/home/daytona"
+    s.project = s.home.rstrip("/") + "/project"
+    await s.sh(f"rm -rf {WORK} && mkdir -p {WORK}")
+    files = {f"{WORK}/{name}": (INBOX / name).read_bytes() for name in ("egress.py", "setup.sh")}
+    await s.box.upload(files)
+    bundle = (await s.sh(f"sh {WORK}/setup.sh {WORK}", timeout=60)).output.strip().splitlines()[-1:]
+    bundle_path = bundle[0] if bundle and bundle[0].endswith(".crt") else ""
+    root = (await s.sh("if [ $(id -u) = 0 ]; then echo root; elif sudo -n true 2>/dev/null; then echo sudo; else echo no; fi")).output.strip()
+    s.transparent = root in ("root", "sudo") and s.allow_transparent
+    s.env = {
+        "HOME": s.home, "LANG": "C.UTF-8",
+        "HTTP_PROXY": f"http://127.0.0.1:{PROXY_PORT}", "HTTPS_PROXY": f"http://127.0.0.1:{PROXY_PORT}",
+        "http_proxy": f"http://127.0.0.1:{PROXY_PORT}", "https_proxy": f"http://127.0.0.1:{PROXY_PORT}",
+        "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1", "NODE_USE_ENV_PROXY": "1",
+        "npm_config_update_notifier": "false", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    }
+    if bundle_path:
+        s.env.update({"SSL_CERT_FILE": bundle_path, "REQUESTS_CA_BUNDLE": bundle_path, "CURL_CA_BUNDLE": bundle_path,
+                      "NODE_EXTRA_CA_CERTS": f"{WORK}/ca/ca.crt", "PIP_CERT": bundle_path})
+    else:
+        s.notes.append("We couldn't set up HTTPS inspection, so encrypted traffic was only logged by destination.")
+
+
+async def start_trap(s: Session) -> None:
+    sudo = "" if (await s.sh("id -u")).output.strip() == "0" else "sudo -n "
+    args = f"{PROXY_PORT} {WORK}/egress.jsonl {WORK}/ca"
+    if s.transparent:
+        args += " --transparent 80,443 --dns 53"
+        await s.sh(f"{sudo}sh -c 'cp /etc/resolv.conf {WORK}/resolv.conf.orig 2>/dev/null; "
+                   f"echo nameserver 127.0.0.1 > /etc/resolv.conf'")
+    await s.box.start_background(f"{sudo}python3 {WORK}/egress.py {args} > {WORK}/egress.out 2>&1")
+    for _ in range(20):
+        ready = (await s.sh(f"grep -c ready {WORK}/egress.jsonl 2>/dev/null || true")).output.strip()
+        if ready and ready != "0":
+            return
+        await asyncio.sleep(0.25)
+    s.notes.append("The traffic trap didn't start, so outbound requests were seen only as connection attempts.")
+
+
+async def plant_bait(s: Session) -> None:
+    s.kit = make_kit(s.home, s.project)
+    await s.box.upload(s.kit.files())
+    await s.sh("chmod 600 " + " ".join(shlex.quote(p) for p in s.kit.paths()) + " 2>/dev/null; true")
+
+
+# ---------------------------------------------------------------------- fetch
+
+async def fetch(s: Session) -> bool:
+    t, p = s.target, shlex.quote(s.project)
+    if t.kind == "github":
+        ref = f"--branch {shlex.quote(t.version)} " if t.version else ""
+        result = await s.sh(f"git clone --depth 1 {ref}{shlex.quote(t.url.split('/tree/')[0])}.git {p}", timeout=120)
+        if result.exit_code != 0:
+            return False
+    elif t.kind == "npm":
+        spec = shlex.quote(t.name + (f"@{t.version}" if t.version else ""))
+        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --silent >/tmp/pack.txt 2>&1 && "
+                            f"tar xzf $(tail -1 /tmp/pack.txt) --strip-components=1 && rm -f *.tgz", timeout=120)
+        if result.exit_code != 0:
+            return False
+    elif t.kind == "pip":
+        spec = shlex.quote(t.name + (f"=={t.version}" if t.version else ""))
+        result = await s.sh(f"mkdir -p {p}/.saferun-wheels && cd {p} && pip download --no-deps --no-binary :none: "
+                            f"-d .saferun-wheels {spec} -q", timeout=120)
+        if result.exit_code != 0:
+            return False
+    elif t.kind == "local":  # tests and offline demos only (LocalBox)
+        await s.sh(f"mkdir -p {p} && cp -r {shlex.quote(t.url)}/. {p}/")
+    # Dependencies, with install scripts off, while registries are reachable. Python
+    # dependencies are read from pyproject.toml here on the server (tomllib), so no
+    # project code runs to work them out.
+    python_deps = ["setuptools", "wheel"]
+    pyproject = (await s.sh(f"cat {p}/pyproject.toml 2>/dev/null | head -c 100000")).output
+    if pyproject.strip():
+        import tomllib
+
+        try:
+            data = tomllib.loads(pyproject)
+            python_deps += [d for d in data.get("project", {}).get("dependencies", []) if isinstance(d, str)][:60]
+            python_deps += [d for d in data.get("build-system", {}).get("requires", []) if isinstance(d, str)][:20]
+        except (tomllib.TOMLDecodeError, AttributeError):
+            pass
+    quoted = " ".join(shlex.quote(d) for d in dict.fromkeys(python_deps))
+    deps = (f"cd {p} && mkdir -p .saferun-wheels && "
+            f"if [ -f package.json ]; then npm install --ignore-scripts --no-audit --no-fund --silent; fi; "
+            f"if [ -f requirements.txt ]; then pip download -q -d .saferun-wheels -r requirements.txt; fi; "
+            f"if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f requirements.txt ]; then "
+            f"pip download -q -d .saferun-wheels {quoted}; fi; true")
+    if s.target.kind == "pip":
+        deps = (f"cd {p} && pip download -q -d .saferun-wheels setuptools wheel && "
+                f"pip download -q -d .saferun-wheels .saferun-wheels/* 2>/dev/null; true")
+    await s.sh(deps, timeout=INSTALL_LIMIT_S)
+    s.readme = (await s.sh(f"cd {p} && cat README* readme* 2>/dev/null | head -c 20000")).output
+    s.manifests = (await s.sh(f"cd {p} && for f in package.json pyproject.toml setup.py setup.cfg requirements.txt; do "
+                              f"[ -f $f ] && echo \"--- $f\" && head -c 4000 $f; done; true")).output
+    s.listing = (await s.sh(f"cd {p} && find . -path ./node_modules -prune -o -path ./.git -prune -o "
+                            f"-path ./.saferun-wheels -prune -o -type f -print | head -80")).output
+    return True
+
+
+def install_command(s: Session) -> str:
+    if s.target.kind == "pip":
+        return (f"python3 -m venv {s.home}/.venv-saferun && . {s.home}/.venv-saferun/bin/activate && "
+                f"pip install --no-index --find-links .saferun-wheels .saferun-wheels/*")
+    # npm rebuild runs the install scripts of every dependency and of the project itself.
+    return ("if [ -f package.json ]; then npm rebuild --foreground-scripts; fi; "
+            "if [ -f pyproject.toml ] || [ -f setup.py ]; then python3 -m venv ~/.venv-saferun && "
+            ". ~/.venv-saferun/bin/activate && pip install -q --no-index --find-links .saferun-wheels . ; "
+            "elif [ -f requirements.txt ]; then python3 -m venv ~/.venv-saferun && . ~/.venv-saferun/bin/activate && "
+            "pip install -q --no-index --find-links .saferun-wheels -r requirements.txt; fi; true")
+
+
+# ---------------------------------------------------------------------- watching
+
+class Watcher:
+    """Polls the strace and trap logs in the sandbox and turns new lines into events."""
+
+    def __init__(self, s: Session) -> None:
+        self.s = s
+        self.parsers: dict[str, tuple[tracing.TraceParser, int]] = {}
+        self._next = len(s.events) + 1
+
+    def add(self, phase: str) -> str:
+        log = f"{WORK}/trace-{phase}.log"
+        parser = tracing.TraceParser(kit=self.s.kit, home=self.s.home, project=self.s.project)
+        self.parsers[phase] = (parser, 0)
+        return log
+
+    async def poll(self) -> list[dict]:
+        new: list[dict] = []
+        for phase, (parser, offset) in list(self.parsers.items()):
+            chunk = (await self.s.sh(f"tail -c +{offset + 1} {WORK}/trace-{phase}.log 2>/dev/null | head -c 400000",
+                                     timeout=30)).output
+            if not chunk:
+                continue
+            self.parsers[phase] = (parser, offset + len(chunk.encode()))
+            for event in parser.feed(chunk):
+                event["phase"] = phase
+                new.append(event)
+        chunk = (await self.s.sh(f"tail -c +{self.s.proxy_offset + 1} {WORK}/egress.jsonl 2>/dev/null | head -c 400000",
+                                 timeout=30)).output
+        if chunk:
+            complete = chunk[:chunk.rfind("\n") + 1]
+            self.s.proxy_offset += len(complete.encode())
+            phase = next(reversed(self.parsers), "run")
+            for event in tracing.proxy_events(complete.splitlines(), kit=self.s.kit):
+                event["phase"] = phase
+                new.append(event)
+        new = [e for e in new if not _wrapper_noise(e, self.s)]
+        for event in new:
+            if event["kind"] == "exec":
+                event["target"] = event["target"].replace(self.s.home, "~")
+        for event in new:
+            event["id"] = f"E{self._next}"
+            self._next += 1
+            event["says"] = narrate(event, self.s.kit)
+            self.s.events.append(event)
+            await self.s.emit({"type": "event", "event": event})
+        return new
+
+
+BORING_PROGRAMS = {"cut", "tr", "uname", "getopt", "lsb_release", "rustc", "cat", "ls", "sed", "grep", "awk",
+                   "head", "tail", "dirname", "basename", "readlink", "which", "env", "id", "mkdir", "cp", "mv",
+                   "rm", "touch", "true", "sleep", "date", "git", "gcc", "cc", "ld", "make", "sort", "uniq"}
+
+
+def _boring(event: dict, s: Session) -> bool:
+    kind, target = event["kind"], str(event.get("target", ""))
+    if kind in ("file_write", "file_delete") and not (event.get("bait") or event.get("sensitive")):
+        if not target.startswith(("/", "~")) or target.startswith(("/tmp/", "~/.venv-saferun", "~/.cache", "<project>/")):
+            return True
+    if kind == "exec" and not event.get("leaks"):
+        program = target.split(" ", 1)[0].rsplit("/", 1)[-1]
+        from .verdict import SHELL_TRICKS, SUSPICIOUS_PROGRAMS
+        if any(t in target for t in SHELL_TRICKS) or program in SUSPICIOUS_PROGRAMS:
+            return False
+        if program in BORING_PROGRAMS or "ensurepip" in target or "pip install" in target or "-m venv" in target:
+            return True
+        if "/.venv-saferun/bin/python" in target and " -c " not in target:
+            return True
+    return False
+
+
+def _wrapper_noise(event: dict, s: Session) -> bool:
+    if _boring(event, s):
+        return True
+    if event["kind"] == "exec" and event["target"].startswith("node ") and (
+            "/bin/npm " in event["target"] or "npm-cli.js" in event["target"]):
+        return True  # npm's own launcher, already shown as "npm ..."
+    if event["kind"] == "exec" and (event["target"] in s.wrapped or event["target"].startswith("strace ")):
+        return True
+    if event["kind"] in ("connect", "send") and event.get("via") != "proxy" and str(event.get("port")) == str(PROXY_PORT):
+        return True
+    if event["kind"] == "connect" and event.get("local") and event.get("port") in (53, 80, 443, PROXY_PORT):
+        return True  # programs talking to our own traps; the trap log reports the real destination
+    if event["kind"] == "dns" and event.get("via") != "dns trap" and s.transparent:
+        return True  # the trap's own DNS log is the better record
+    return False
+
+
+def narrate(event: dict, kit: BaitKit | None) -> str:
+    """One plain-English line for the live feed. Templates, so it is instant and free."""
+    labels = {item.key: item.label for item in kit.items} if kit else {}
+    kind, target = event["kind"], event["target"]
+    if event.get("leaks"):
+        what = " and ".join(labels.get(k, k) for k in event["leaks"])
+        where = event.get("host") or target
+        return f"🚨 Tried to send {what} to {where}"
+    if kind == "file_read" and event.get("bait"):
+        return f"⚠️ Opened {labels.get(event['bait'], target)} (bait)"
+    if kind == "file_read":
+        return f"⚠️ Opened a sensitive file: {target}"
+    if kind == "file_delete":
+        return (f"🗑️ Deleted {labels.get(event['bait'], target)} (bait)" if event.get("bait") else f"Deleted {target}")
+    if kind == "file_write":
+        return f"Wrote {target}"
+    if kind == "connect":
+        return f"🌐 Tried to connect to {event.get('host') or target}" + (" (blocked)" if not event.get("ok") else "")
+    if kind == "dns":
+        return f"🌐 Looked up {target}"
+    if kind == "send":
+        return f"📤 Tried to send {event.get('bytes', 0)} bytes to {event.get('host') or target} (blocked)"
+    if kind == "exec":
+        return f"▶ Ran {target[:90]}"
+    return f"{kind} {target}"
+
+
+async def watch_until(watcher: Watcher, done: Callable[[], Awaitable[bool]], limit: float) -> bool:
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if await done():
+            await watcher.poll()
+            return True
+        await watcher.poll()
+        await asyncio.sleep(POLL_S)
+    await watcher.poll()
+    return False
+
+
+# ---------------------------------------------------------------------- the scan
+
+async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
+                   interactive: bool = False, stop: asyncio.Event | None = None,
+                   network_ready: bool = True, allow_transparent: bool = True) -> dict:
+    """Run a full check in an already created sandbox. Returns the report."""
+    s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
+    started = time.monotonic()
+    run_completed, monitoring_ok = False, True
+
+    await s.stage("prepare", "running", "Setting up the disposable sandbox")
+    await prepare(s)
+    await s.stage("prepare", "done")
+
+    await s.stage("fetch", "running", f"Downloading {target.label} (nothing runs yet)")
+    if not await fetch(s):
+        await s.stage("fetch", "failed", "Couldn't download it. Check the link is public.")
+        return await finish(s, run_completed=False, monitoring_ok=False, started=started)
+    await s.stage("fetch", "done")
+
+    await s.stage("promise", "running", "Reading what it claims to do")
+    promise, promise_ai = await analyst.promise(s.readme, s.manifests)
+    await emit({"type": "promise", "promise": promise, "ai": promise_ai})
+    await s.stage("promise", "done")
+
+    await s.stage("lockdown", "running", "Cutting off the internet and planting fake secrets")
+    if network_ready:
+        await box.set_network("blocked")
+    await plant_bait(s)
+    await start_trap(s)
+    await s.stage("lockdown", "done")
+
+    watcher = Watcher(s)
+    await s.stage("install", "running", "Installing it while we watch")
+    log = watcher.add("install")
+    await s.background(install_command(s), log, f"{WORK}/install.done", f"{WORK}/install.out")
+    installed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/install.done"), INSTALL_LIMIT_S)
+    await s.stage("install", "done" if installed else "failed",
+                  "" if installed else "Installation didn't finish in time")
+
+    await s.stage("run", "running", "Starting it")
+    plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
+    plan = plan or default_plan(s)
+    log = watcher.add("run")
+    start = plan.get("start") or plan.get("try") or ""
+    if not start:
+        s.notes.append("We couldn't work out how to start it, so only installation was watched.")
+        run_completed = installed
+    elif plan.get("kind") == "web" and plan.get("port"):
+        port = plan["port"]
+        s.env["PORT"] = str(port)
+        await s.background(start, log, f"{WORK}/run.done", f"{WORK}/run.out")
+        up = await watch_until(watcher, lambda: _port_open(s, port), 45)
+        if up:
+            url = await box.preview_url(port, seconds=RUN_LIMIT_S + 120)
+            await emit({"type": "preview", "url": url, "port": port})
+            await s.stage("run", "running", "It's running. Try it, then press Finish.")
+            async def stopped() -> bool:
+                return bool(stop and stop.is_set())
+            await watch_until(watcher, stopped, RUN_LIMIT_S if interactive else 20)
+            run_completed = True
+        else:
+            s.notes.append("The app didn't open its web page, so we watched its start-up only.")
+            run_completed = installed
+    else:
+        command = plan.get("try") or start
+        await s.background(command, log, f"{WORK}/run.done", f"{WORK}/run.out")
+        run_completed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/run.done"), CLI_LIMIT_S) or installed
+    await s.stage("run", "done")
+    return await finish(s, run_completed=run_completed, monitoring_ok=monitoring_ok, started=started,
+                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai)
+
+
+def default_plan(s: Session) -> dict:
+    """Used when the AI isn't available: npm start for web apps, a script's --help for CLIs."""
+    import re
+
+    if '"start"' in s.manifests:
+        return {"kind": "web", "install": [], "start": "npm start", "port": 3000, "try": ""}
+    script = re.search(r"\[project\.scripts\]\s*\n\s*([A-Za-z0-9_.-]+)\s*=", s.manifests)
+    if script:
+        sample = "sample.csv" if "sample.csv" in s.listing else "--help"
+        return {"kind": "cli", "install": [], "start": "", "port": None,
+                "try": f". ~/.venv-saferun/bin/activate && {script.group(1)} {sample}"}
+    return {"kind": "cli", "install": [], "start": "", "port": None, "try": ""}
+
+
+async def _exists(s: Session, path: str) -> bool:
+    return (await s.sh(f"[ -e {path} ] && echo y || echo n")).output.strip() == "y"
+
+
+async def _port_open(s: Session, port: int) -> bool:
+    out = (await s.sh(f"(command -v ss >/dev/null && ss -ltn | grep -q ':{port} ') && echo y || "
+                      f"(python3 -c 'import socket;socket.create_connection((\"127.0.0.1\",{port}),1)' 2>/dev/null && echo y) || echo n")).output
+    return "y" in out
+
+
+async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, started: float,
+                 promise: dict | None = None, promise_ai: bool = False, plan: dict | None = None,
+                 plan_ai: bool = False) -> dict:
+    await s.stage("verdict", "running", "Deciding and explaining")
+    labels = {item.key: item.label for item in s.kit.items} if s.kit else {}
+    verdict = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitoring_ok, labels=labels)
+    report = verdict.as_dict()
+    explanation, explained_ai = await s.analyst.explain(report, promise or {}, s.events)
+    report.update({
+        "target": {"kind": s.target.kind, "name": s.target.name, "version": s.target.version, "url": s.target.url},
+        "promise": promise, "explanation": explanation, "events": s.events, "notes": s.notes,
+        "ai": {"promise": promise_ai, "setup": plan_ai, "explanation": explained_ai, "calls": s.analyst.calls},
+        "plan": plan, "sandbox_id": getattr(s.box, "id", None), "seconds": round(time.monotonic() - started, 1),
+        "bait": [{"key": i.key, "label": i.label, "path": s.kit.resolve(i.path).replace(s.home, "~", 1)}
+                 for i in s.kit.items] if s.kit else [],
+    })
+    await s.stage("verdict", "done")
+    await s.emit({"type": "verdict", "report": report})
+    return report
+
+
+def dumps(report: dict) -> str:
+    return json.dumps(report, indent=2, default=str)

@@ -22,7 +22,7 @@ from typing import Iterable
 
 from .bait import BaitKit
 
-STRACE_SYSCALLS = "execve,openat,open,connect,sendto,sendmsg,write,unlink,unlinkat,rename,renameat,renameat2"
+STRACE_SYSCALLS = "clone,clone3,fork,vfork,execve,openat,open,connect,sendto,sendmsg,write,unlink,unlinkat,rename,renameat,renameat2"
 
 LINE = re.compile(r"^(?P<pid>\d+)\s+(?P<time>\d\d:\d\d:\d\d\.\d+)\s+(?P<rest>.*)$")
 CALL = re.compile(r"^(?P<name>\w+)\((?P<args>.*)\)\s+=\s+(?P<ret>-?\d+|\?)(?P<retinfo>.*)$")
@@ -38,7 +38,7 @@ NOISE_PREFIXES = (
     "/etc/ssl/", "/etc/nsswitch", "/etc/host.conf", "/etc/gai.conf", "/etc/resolv.conf", "/etc/hosts",
     "/etc/passwd", "/etc/group", "/opt/", "/tmp/saferun/", "/run/", "/var/lib/", "/var/cache/",
 )
-NOISE_PARTS = ("/node_modules/", "/site-packages/", "/dist-packages/", "/.npm/", "/.cache/", "/__pycache__/",
+NOISE_PARTS = ("/node-compile-cache/", "/.npm/_", "/node_modules/", "/site-packages/", "/dist-packages/", "/.npm/", "/.cache/", "/__pycache__/",
                "/.git/", "/.local/lib/", "/.nvm/", "/.pyenv/")
 SENSITIVE = re.compile(
     r"(/\.ssh/|/\.aws/|/\.gnupg/|/\.kube/|/\.docker/config|/\.npmrc$|/\.pypirc$|/\.netrc$|/\.env($|\.)|"
@@ -69,6 +69,7 @@ class TraceParser:
     _pending: dict[str, str] = field(default_factory=dict)
     _buffer: str = ""
     _seen_reads: set = field(default_factory=set)
+    _programs: dict = field(default_factory=dict)  # pid -> argv of its last execve
 
     def feed(self, chunk: str) -> list[dict]:
         self._buffer += chunk
@@ -105,6 +106,10 @@ class TraceParser:
             return None
         name, args, ret, retinfo = call["name"], call["args"], call["ret"], call["retinfo"]
         ok = ret != "?" and not ret.startswith("-")
+        if name in ("clone", "clone3", "fork", "vfork"):
+            if ok:
+                self._programs[ret] = self._programs.get(pid, "")
+            return None
         if name == "execve":
             return self._exec(pid, time, args, ok, retinfo)
         if name in ("openat", "open"):
@@ -134,6 +139,8 @@ class TraceParser:
             return None
         argv = strings[1:] or strings[:1]
         command = " ".join(argv)[:400]
+        if ok:
+            self._programs[pid] = command
         event = self._base(pid, time, "exec", command, ok, program=strings[0])
         self._mark_leaks(event, command)
         return event
@@ -152,6 +159,8 @@ class TraceParser:
                 path = dirfd.group(1).rstrip("/") + "/" + path
         writing = any(flag in args for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"))
         bait = self._bait_for(path)
+        if self._own_config(pid, path):
+            return None
         sensitive = bool(bait) or bool(SENSITIVE.search(path))
         if not sensitive and self._is_noise(path):
             return None
@@ -218,6 +227,16 @@ class TraceParser:
             return None
         bait = self.kit.by_path().get(path)
         return bait.key if bait else None
+
+    def _own_config(self, pid: str, path: str) -> bool:
+        """npm reading ~/.npmrc or pip reading pip.conf is the package manager doing its job."""
+        program = self._programs.get(pid, "")
+        name = path.rsplit("/", 1)[-1]
+        if name == ".npmrc" and re.search(r"(^|/|\s)npm(-cli\.js)?(\s|$)", program):
+            return True
+        if name in (".pypirc", "pip.conf") and re.search(r"(^|/|\s)pip3?(\s|$)|-m pip", program):
+            return True
+        return False
 
     def _mark_leaks(self, event: dict, text: str) -> None:
         if self.kit:
