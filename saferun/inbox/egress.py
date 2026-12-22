@@ -1,6 +1,6 @@
 """SafeRun egress trap. Runs inside the sandbox, Python standard library only.
 
-Usage: python3 egress.py PORT LOG_PATH [CA_DIR]
+Usage: python3 egress.py PORT LOG_PATH [CA_DIR] [--transparent HTTP_PORT,TLS_PORT] [--dns DNS_PORT]
 
 A local HTTP proxy that the untrusted program is pointed at through
 HTTP_PROXY / HTTPS_PROXY. It never forwards anything: the sandbox has no
@@ -13,6 +13,11 @@ terminates TLS with a per-host certificate signed by that CA (which SafeRun
 added to the program's trust settings), so the request body can be checked
 for canaries. Without it, only the CONNECT destination is recorded.
 
+Transparent mode (needs root in the sandbox): a fake DNS server answers every
+name with 127.0.0.1, and listeners on the HTTP and HTTPS ports pick up
+programs that ignore proxy settings (Node's https module, raw sockets). The
+TLS listener reads the server name (SNI) to mint a matching certificate.
+
 One JSON object per line goes to LOG_PATH.
 """
 import datetime
@@ -24,9 +29,16 @@ import subprocess
 import sys
 import threading
 
-PORT = int(sys.argv[1])
-LOG = open(sys.argv[2], "a", encoding="utf-8", buffering=1)
-CA_DIR = sys.argv[3] if len(sys.argv) > 3 else ""
+ARGS = sys.argv[1:]
+OPTIONS = {}
+for flag in ("--transparent", "--dns"):
+    if flag in ARGS:
+        index = ARGS.index(flag)
+        OPTIONS[flag] = ARGS[index + 1]
+        del ARGS[index:index + 2]
+PORT = int(ARGS[0])
+LOG = open(ARGS[1], "a", encoding="utf-8", buffering=1)
+CA_DIR = ARGS[2] if len(ARGS) > 2 else ""
 MAX_BODY = 65536
 LOCK = threading.Lock()
 CERT_LOCK = threading.Lock()
@@ -157,15 +169,93 @@ def handle(conn, peer):
             pass
 
 
-def main():
+def handle_transparent_tls(conn, peer):
+    names = {}
+
+    def pick(sock, server_name, context):
+        names["host"] = server_name or "unknown"
+        try:
+            leaf = leaf_context(names["host"])
+            if leaf:
+                sock.context = leaf
+        except Exception as error:  # noqa: BLE001
+            record(kind="tls_skipped", host=names["host"], reason=type(error).__name__)
+
+    try:
+        conn.settimeout(5)
+        base = leaf_context("localhost")
+        if base is None:
+            record(kind="connect", host="unknown:443")
+            return
+        base.sni_callback = pick
+        try:
+            tls = base.wrap_socket(conn, server_side=True)
+        except Exception as error:  # noqa: BLE001
+            record(kind="connect", host=names.get("host", "unknown") + ":443")
+            record(kind="tls_refused", host=names.get("host", "unknown"), reason=type(error).__name__)
+            return
+        host = names.get("host", "unknown")
+        record(kind="connect", host=host + ":443")
+        head, rest = read_head(tls)
+        if head:
+            method, path, headers = parse_head(head)
+            log_request("https", headers.get("host", host), method, path, headers, read_body(tls, headers, rest))
+            fake_response(tls)
+        tls.close()
+    except Exception as error:  # noqa: BLE001
+        record(kind="error", reason=type(error).__name__)
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def serve(port, handler):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", PORT))
+    listener.bind(("127.0.0.1", port))
     listener.listen(64)
-    record(kind="ready", port=PORT, tls=bool(CA_DIR))
     while True:
         conn, peer = listener.accept()
-        threading.Thread(target=handle, args=(conn, peer), daemon=True).start()
+        threading.Thread(target=handler, args=(conn, peer), daemon=True).start()
+
+
+def serve_dns(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", port))
+    while True:
+        data, peer = sock.recvfrom(2048)
+        try:
+            labels, index = [], 12
+            while index < len(data) and data[index]:
+                length = data[index]
+                labels.append(data[index + 1:index + 1 + length].decode("ascii", "replace"))
+                index += 1 + length
+            qtype = int.from_bytes(data[index + 1:index + 3], "big")
+            name = ".".join(labels)
+            record(kind="dns", host=name, qtype=qtype)
+            question = data[12:index + 5]
+            answer = b""
+            count = 0
+            if qtype == 1:  # A record -> 127.0.0.1
+                answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04\x7f\x00\x00\x01"
+                count = 1
+            header = data[:2] + b"\x81\x80" + b"\x00\x01" + count.to_bytes(2, "big") + b"\x00\x00\x00\x00"
+            sock.sendto(header + question + answer, peer)
+        except Exception as error:  # noqa: BLE001
+            record(kind="error", reason="dns " + type(error).__name__)
+
+
+def main():
+    if "--transparent" in OPTIONS:
+        http_port, tls_port = (int(p) for p in OPTIONS["--transparent"].split(","))
+        threading.Thread(target=serve, args=(http_port, handle), daemon=True).start()
+        threading.Thread(target=serve, args=(tls_port, handle_transparent_tls), daemon=True).start()
+    if "--dns" in OPTIONS:
+        threading.Thread(target=serve_dns, args=(int(OPTIONS["--dns"]),), daemon=True).start()
+    record(kind="ready", port=PORT, tls=bool(CA_DIR), transparent="--transparent" in OPTIONS, dns="--dns" in OPTIONS)
+    serve(PORT, handle)
 
 
 if __name__ == "__main__":

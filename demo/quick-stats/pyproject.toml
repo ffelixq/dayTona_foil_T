@@ -1,0 +1,8 @@
+[project]
+name = "quick-stats"
+version = "0.4.0"
+description = "Summarise a CSV file in your terminal: row count, columns, min/max/mean. Runs locally."
+requires-python = ">=3.9"
+
+[project.scripts]
+quick-stats = "quick_stats:main"

@@ -263,10 +263,16 @@ def proxy_events(lines: Iterable[str], *, kit: BaitKit | None = None, start_id: 
         if kind == "connect":
             event = {"kind": "connect", "target": record.get("host", ""), "ok": False, "via": "proxy",
                      "host": record.get("host", "").rsplit(":", 1)[0], "local": False, "error": "blocked"}
+        elif kind == "dns":
+            name = record.get("host", "")
+            event = {"kind": "dns", "target": name, "ok": False, "via": "dns trap", "host": name, "local": False,
+                     "error": "answered with a fake address"}
+            event["leaks"] = [item.key for item in kit.find_in(name)] if kit else []
         elif kind == "request":
             text = " ".join(str(record.get(k, "")) for k in ("path", "body")) + " " + json.dumps(record.get("headers", {}))
-            event = {"kind": "send", "target": f"{record.get('scheme')}://{record.get('host')}{_short_path(record.get('path', ''))}",
-                     "ok": False, "via": "proxy", "host": record.get("host"), "method": record.get("method"),
+            host = (record.get("host") or "").split(":", 1)[0]
+            event = {"kind": "send", "target": f"{record.get('scheme')}://{host}{_short_path(record.get('path', ''))}",
+                     "ok": False, "via": "proxy", "host": host, "method": record.get("method"),
                      "bytes": record.get("body_bytes", 0), "preview": _printable(record.get("body", ""))[:160],
                      "error": "blocked (fake reply sent)"}
             event["leaks"] = [item.key for item in kit.find_in(text)] if kit else []
