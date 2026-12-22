@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import shlex
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -105,7 +106,16 @@ class Sandbox:
     async def exec(self, command: str, *, cwd: str | None = None, env: dict[str, str] | None = None,
                    timeout: int = 120) -> ExecResult:
         started = time.monotonic()
-        response = await self._raw.process.exec(command, cwd=cwd, env=env, timeout=timeout)
+        # Daytona images log in with zsh; SafeRun's commands are written for bash.
+        for attempt in range(2):
+            try:
+                response = await self._raw.process.exec(f"bash -c {shlex.quote(command)}", cwd=cwd, env=env,
+                                                        timeout=timeout)
+                break
+            except Exception as error:  # noqa: BLE001
+                # One retry for a dropped connection to the sandbox, never for a command's own failure.
+                if attempt or "ConnectionTimeout" not in type(error).__name__:
+                    raise
         return ExecResult(getattr(response, "exit_code", None), getattr(response, "result", "") or "",
                           time.monotonic() - started)
 
@@ -120,7 +130,7 @@ class Sandbox:
         """Start a long-running command (an app server, a tracer). Returns (session_id, command_id)."""
         session = session or "saferun-" + uuid.uuid4().hex[:8]
         await self._raw.process.create_session(session)
-        request = self._v0.SessionExecuteRequest(command=command, run_async=True)
+        request = self._v0.SessionExecuteRequest(command=f"bash -c {shlex.quote(command)}", run_async=True)
         response = await self._raw.process.execute_session_command(session, request)
         return session, getattr(response, "cmd_id", None) or getattr(response, "command_id", "")
 

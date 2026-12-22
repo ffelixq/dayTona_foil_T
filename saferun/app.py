@@ -75,7 +75,8 @@ class Scan:
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     done: bool = False
     created: float = field(default_factory=time.time)
-    mode: str = "scan"          # scan | fix
+    mode: str = "scan"          # scan | fix | compare
+    interactive: bool = True    # a person uses the live preview; False = SafeRun clicks through itself
     before: dict | None = None  # for a fix: the report being fixed
     parent: str | None = None
     versions: list = field(default_factory=list)  # for a compare: [(label, Target), (label, Target)]
@@ -195,7 +196,7 @@ async def run(scan: Scan) -> None:
                 box, scan.target, analyst, emit, scan.before or {}, network_ready=live, allow_transparent=live))
         else:
             scan.report = await in_sandbox(scan, scan.emit, lambda box, emit, live: _run_scan(
-                box, scan.target, analyst, emit, live, interactive=True, stop=scan.stop))
+                box, scan.target, analyst, emit, live, interactive=scan.interactive, stop=scan.stop))
     except Exception as error:  # noqa: BLE001 - always tell the page something
         await scan.emit({"type": "error", "message": f"The check stopped unexpectedly ({type(error).__name__})."})
     finally:

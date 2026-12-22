@@ -159,11 +159,18 @@ async def lock_network(s: Session) -> str:
     from .sandbox.daytona import NetworkPolicyUnavailable
 
     try:
-        await s.box.set_network("blocked")
+        await asyncio.wait_for(s.box.set_network("blocked"), 20)
         if await egress_blocked(s):
             return "provider"
-    except NetworkPolicyUnavailable:
+    except (NetworkPolicyUnavailable, asyncio.TimeoutError):
         pass  # Daytona Tier 1 and 2: no per-sandbox policy, so lock it from inside
+    try:
+        return await _firewall(s)
+    except Exception:  # noqa: BLE001 - a lock we can't confirm counts as no lock
+        return "open"
+
+
+async def _firewall(s: Session) -> str:
     root = (await s.sh("id -u")).output.strip() == "0"
     sudo = "" if root else "sudo -n "
     await s.box.upload({f"{WORK}/firewall.sh": FIREWALL.encode()})
@@ -338,8 +345,17 @@ def _boring(event: dict, s: Session) -> bool:
     return False
 
 
+# The sandbox provider's own agent keeps talking to its home base; once the trap answers
+# DNS for the whole sandbox, those lookups show up too. They are not the tested code.
+INFRA_SUFFIXES = (".daytona.io", ".daytonaproxy01.net")
+
+
 def _wrapper_noise(event: dict, s: Session) -> bool:
     if _boring(event, s):
+        return True
+    host = str(event.get("host") or "").lower().rstrip(".")
+    if event["kind"] in ("dns", "connect", "send") and not event.get("leaks") and not event.get("pid") \
+            and host.endswith(INFRA_SUFFIXES):
         return True
     if event["kind"] == "exec" and event["target"].startswith("node ") and (
             "/bin/npm " in event["target"] or "npm-cli.js" in event["target"]):
@@ -539,8 +555,21 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
                             extra={"fix": {"applied": False, "edits": [], "ai": patch_ai}})
     changed = apply_edits(files, edits)
     await box.upload({f"{s.project}/{path}": text.encode() for path, text in changed.items()})
-    shown = [{"path": e["path"], "why": e["why"], "diff": unified(files[e["path"]], changed[e["path"]], e["path"])}
-             for e in edits]
+    broken = await syntax_errors(s, changed)
+    for path in broken:  # never prove a "fix" that only works because it broke the file
+        changed.pop(path)
+        await box.upload({f"{s.project}/{path}": files[path].encode()})
+    if broken:
+        s.notes.append("The AI's change to " + ", ".join(broken) + " broke the file, so that change was undone.")
+    if not changed:
+        await s.stage("patch", "failed", "The AI's fix broke the code, so it wasn't applied.")
+        return await finish(s, run_completed=False, monitoring_ok=True, started=started, promise=promise,
+                            extra={"fix": {"applied": False, "edits": [], "ai": patch_ai, "broken": broken}})
+    edits = [e for e in edits if e["path"] in changed]
+    shown = []
+    for path in dict.fromkeys(e["path"] for e in edits):
+        why = "; ".join(dict.fromkeys(e["why"] for e in edits if e["path"] == path and e["why"]))
+        shown.append({"path": path, "why": why, "diff": unified(files[path], changed[path], path)})
     await emit({"type": "patch", "edits": shown})
     await s.stage("patch", "done", f"Applied {len(edits)} change(s). Re-running with new fake secrets")
 
@@ -553,7 +582,13 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
     after = decide(s.events, promise, run_completed=run_completed, monitoring_ok=True,
                    labels={i.key: i.label for i in s.kit.items}).as_dict()
     comparison = compare(before, after, run_completed=run_completed)
-    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "app_works": app_works(s)})
+    works = app_works(s)
+    was_web = bool(before.get("visits")) or (before.get("plan") or {}).get("kind") == "web"
+    if was_web and not (works and works["ok"] == works["total"] > 0):
+        comparison["proved"] = False  # the app ran before the fix; it must still run after it
+        s.notes.append("The patched app didn't work the way the original did, so the fix isn't proven.")
+    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "app_works": works or
+                       ({"ok": 0, "total": max(1, len(before.get("visits") or []))} if was_web else None)})
     return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started, promise=promise,
                         plan=plan, extra={"fix": comparison})
 
@@ -579,6 +614,24 @@ async def suspect_files(s: Session, before: dict, limit: int = 8) -> dict[str, s
         if len(files) >= limit:
             break
     return files
+
+
+async def syntax_errors(s: Session, changed: dict[str, str]) -> list[str]:
+    """Files the patch left unparseable: JSON checked here, JavaScript and Python in the sandbox."""
+    broken = []
+    for path, text in changed.items():
+        if path.endswith(".json"):
+            try:
+                json.loads(text)
+            except ValueError:
+                broken.append(path)
+            continue
+        q = shlex.quote(path)
+        check = (f"node --check {q}" if path.endswith((".js", ".cjs", ".mjs")) else
+                 f"python3 -m py_compile {q}" if path.endswith(".py") else "")
+        if check and (await s.sh(f"cd {shlex.quote(s.project)} && {check}")).exit_code not in (0, None):
+            broken.append(path)
+    return broken
 
 
 def apply_edits(files: dict[str, str], edits: list[dict]) -> dict[str, str]:

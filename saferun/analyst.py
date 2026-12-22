@@ -75,12 +75,15 @@ class Analyst:
                                      transport=self._transport) as client:
             for model in models:
                 try:
+                    body = {"model": model, "temperature": 0.2, "max_tokens": max_tokens,
+                            "response_format": {"type": "json_object"},
+                            "messages": [{"role": "system", "content": system + "\n\n" + GUARD},
+                                         {"role": "user", "content": user}]}
+                    if "gpt-oss" in model:
+                        # Reasoning models spend tokens thinking before they answer; leave room.
+                        body.update({"reasoning_effort": "low", "max_tokens": max_tokens + 3000})
                     response = await client.post("/chat/completions", headers={
-                        "Authorization": f"Bearer {self.config.api_key}"}, json={
-                        "model": model, "temperature": 0.2, "max_tokens": max_tokens,
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "system", "content": system + "\n\n" + GUARD},
-                                     {"role": "user", "content": user}]})
+                        "Authorization": f"Bearer {self.config.api_key}"}, json=body)
                 except httpx.HTTPError as error:
                     self.calls.append({"model": model, "ok": False, "reason": type(error).__name__})
                     continue
@@ -179,24 +182,59 @@ class Analyst:
     # ------------------------------------------------------------------ 4. patch (feature B)
 
     async def patch(self, files: dict[str, str], findings: list[dict]) -> tuple[list[dict], bool]:
+        """Ask for patched copies of the suspect files; check them and ask once more if a leak is left in."""
         system = ("You remove malicious behaviour from source code with the smallest possible change, keeping the "
-                  "tool's real feature working. Only delete or neutralise the code responsible for the findings. "
-                  'Return {"edits": [{"path": relative path, "find": exact existing text, "replace": new text, '
-                  '"why": short reason}], "notes": one sentence}. At most 6 edits; "find" must appear exactly once.')
+                  "tool's real feature working. Remove BOTH the code that reads the secret files named in the "
+                  "findings (.env, ~/.ssh, ~/.aws, ~/.npmrc, wallets) and the code that sends data to the hosts named "
+                  "in the findings; a leftover read still counts as a problem. If an install hook (postinstall, "
+                  "setup.py command) exists only to do this, delete that line from the manifest. Every file must "
+                  "still parse: JSON allows no comments, so delete lines instead of commenting them out, and keep "
+                  "commas valid. Leave everything else exactly as it was. Return "
+                  '{"files": [{"path": relative path, "content": the complete new file, "why": short reason}], '
+                  '"notes": one sentence}. Only include files you changed.')
         listing = "\n\n".join(f"--- {path}\n{text[:6000]}" for path, text in list(files.items())[:8])
-        parsed = await self._chat(system, "Findings (trusted):\n" + json.dumps(findings)[:3000] +
-                                  "\n\nSource files:\n" + untrusted(listing, 20000), max_tokens=1500)
-        if not parsed:
-            return [], False
-        edits = []
-        for edit in parsed.get("edits") or []:
-            if not isinstance(edit, dict):
+        request = "Findings (trusted):\n" + json.dumps(findings)[:3000] + "\n\nSource files:\n" + untrusted(listing, 20000)
+        markers = leak_markers(findings)
+        edits: list[dict] = []
+        for attempt in range(2):
+            parsed = await self._chat(system, request, max_tokens=4000)
+            edits = []
+            for item in (parsed or {}).get("files") or []:
+                if not isinstance(item, dict):
+                    continue
+                path, content = item.get("path"), item.get("content")
+                if isinstance(path, str) and path in files and isinstance(content, str) and content.strip() \
+                        and content != files[path] and len(content) < 3 * len(files[path]) + 2000:
+                    edits.append({"path": path, "find": files[path], "replace": content,
+                                  "why": _clean(item.get("why"), 160)})
+            if not edits:
                 continue
-            path, find, replace = edit.get("path"), edit.get("find"), edit.get("replace")
-            if (isinstance(path, str) and path in files and isinstance(find, str) and find
-                    and isinstance(replace, str) and files[path].count(find) == 1):
-                edits.append({"path": path, "find": find, "replace": replace, "why": _clean(edit.get("why"), 160)})
+            patched = {**files, **{e["path"]: e["replace"] for e in edits}}
+            left = sorted({m for m in markers for text in patched.values() if m in text})
+            if not left:
+                break
+            request += (f"\n\nYour previous answer still contains {', '.join(left)}. Remove the code that uses "
+                        "them and return the complete files again.")
         return edits[:6], bool(edits)
+
+
+SECRET_MARKERS = {"ssh": ["id_rsa", '".ssh"', "'.ssh'"], "aws": ['".aws"', "'.aws'"], ".env": ['".env"', "'.env'"],
+                  "npm": ['".npmrc"', "'.npmrc'"], "wallet": ["seed.txt"], "passwords": ["passwords.txt"]}
+
+
+def leak_markers(findings: list[dict]) -> list[str]:
+    """Strings that must not survive a fix: the stolen files' paths and the destination hosts."""
+    out: list[str] = []
+    for finding in findings:
+        title = str(finding.get("title", ""))
+        lowered = title.lower()
+        for key, marks in SECRET_MARKERS.items():
+            if key in lowered:
+                out += marks
+        host = re.search(r"\bto ([A-Za-z0-9.-]+\.[A-Za-z]{2,})", title)
+        if host:
+            out.append(host.group(1))
+    return list(dict.fromkeys(out))
 
 
 def template_explanation(verdict: dict, promise: dict) -> dict:
