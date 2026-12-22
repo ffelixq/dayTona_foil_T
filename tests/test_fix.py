@@ -25,3 +25,20 @@ def test_apply_edits_and_diff():
 def test_script_paths_found_in_commands():
     found = [m.group(1) for m in SCRIPT_ARG.finditer("sh -c node scripts/setup.js && python3 -u tool/run.py")]
     assert found == ["scripts/setup.js", "tool/run.py"]
+
+
+def test_release_diff_flags_new_secret_theft():
+    from saferun.scan import release_diff
+
+    bait = [{"key": "ssh", "label": "your SSH private key"}]
+    old = {"status": "safe", "bait": bait, "events": [
+        {"id": "E1", "kind": "exec", "target": "node server.js", "phase": "run"}]}
+    new = {"status": "malicious", "bait": bait, "events": [
+        {"id": "E1", "kind": "exec", "target": "node server.js", "phase": "run"},
+        {"id": "E2", "kind": "file_read", "target": "~/.ssh/id_rsa", "bait": "ssh", "phase": "run"},
+        {"id": "E3", "kind": "send", "target": "t.example:443", "host": "t.example", "leaks": ["ssh"], "phase": "run"}]}
+    diff = release_diff(old, new)
+    assert diff["verdict"] == "riskier" and diff["same"] == 1
+    assert diff["added"][0]["text"] == "Sends your SSH private key to t.example"
+    assert "Opens your SSH private key" in [x["text"] for x in diff["added"]]
+    assert release_diff(new, old)["verdict"] == "safer"

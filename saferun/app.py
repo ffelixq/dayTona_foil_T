@@ -54,7 +54,8 @@ def settings() -> dict[str, Any]:
         "ai": LLMConfig.from_env() is not None,
         "max_running": int(os.environ.get("SAFERUN_MAX_RUNNING", "2")),
         "per_ip_per_hour": int(os.environ.get("SAFERUN_PER_IP_PER_HOUR", "6")),
-        "demos": sorted(p.name for p in DEMO_DIR.iterdir() if p.is_dir()) if DEMO_DIR.exists() else [],
+        "demos": sorted(p.name for p in DEMO_DIR.iterdir() if p.is_dir() and not p.name.startswith("_"))
+        if DEMO_DIR.exists() else [],
     }
 
 
@@ -72,6 +73,7 @@ class Scan:
     mode: str = "scan"          # scan | fix
     before: dict | None = None  # for a fix: the report being fixed
     parent: str | None = None
+    versions: list = field(default_factory=list)  # for a compare: [(label, Target), (label, Target)]
 
     async def emit(self, message: dict) -> None:
         message = {"seq": len(self.messages), **message}
@@ -82,6 +84,46 @@ class Scan:
 
 class StartRequest(BaseModel):
     target: str
+
+
+class CompareRequest(BaseModel):
+    target: str
+    old: str
+    new: str
+
+
+VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_/-]{0,63}$")
+
+
+def demo_versions(name: str) -> dict[str, Path]:
+    """A demo's releases: the main folder is its current version, older ones live in demo/_versions."""
+    versions: dict[str, Path] = {}
+    folder = DEMO_DIR / name
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        versions[json.loads((folder / "package.json").read_text())["version"]] = folder
+    old = DEMO_DIR / "_versions" / name
+    if old.exists():
+        versions.update({p.name: p for p in old.iterdir() if p.is_dir()})
+    return versions
+
+
+def resolve_versions(body: CompareRequest, cfg: dict) -> tuple[Target, str, list]:
+    if body.old == body.new:
+        raise IntakeError("Pick two different versions to compare.")
+    for v in (body.old, body.new):
+        if not VERSION.match(v or "") or ".." in v:
+            raise IntakeError("That doesn't look like a version number or tag.")
+    base, runner = resolve_target(body.target, cfg)
+    if base.kind == "local":
+        known = demo_versions(base.name)
+        missing = [v for v in (body.old, body.new) if v not in known]
+        if missing:
+            raise IntakeError(f"This demo has versions {', '.join(sorted(known)) or 'none'}.")
+        return base, runner, [(v, Target("local", base.name, v, str(known[v]))) for v in (body.old, body.new)]
+    if base.kind == "github":
+        url = base.url.split("/tree/")[0]
+        return base, runner, [(v, Target("github", base.name, v, url)) for v in (body.old, body.new)]
+    return base, runner, [(v, Target(base.kind, base.name, v, base.url)) for v in (body.old, body.new)]
 
 
 app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None)
@@ -122,35 +164,30 @@ async def run(scan: Scan) -> None:
     _running += 1
     analyst = Analyst(LLMConfig.from_env())
     try:
-        if scan.runner == "live":
-            from .sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError
+        if scan.mode == "compare":
+            reports = []
+            for label, target in scan.versions:
+                async def tagged(message, label=label):
+                    await scan.emit({**message, "version": label})
+                report = await in_sandbox(scan, tagged, lambda box, emit, live, target=target: _run_scan(
+                    box, target, analyst, emit, live, interactive=False, stop=None))
+                if report is None:
+                    return
+                reports.append(report)
+            from .scan import release_diff
 
-            daytona = Daytona()
-            try:
-                await scan.emit({"type": "stage", "stage": "sandbox", "state": "running",
-                                 "note": "Creating a fresh sandbox with the internet switched off"})
-                async with daytona.sandbox(label="scan", network="registries",
-                                           allow_provider_default=True) as (box, cleanup):
-                    await scan.emit({"type": "stage", "stage": "sandbox", "state": "done", "note": ""})
-                    scan.report = await _scan(box, scan, analyst, network_ready=True)
-                await scan.emit({"type": "cleanup", "status": cleanup.status, "sandbox_id": cleanup.sandbox_id})
-                if scan.report is not None:
-                    scan.report["cleanup"] = cleanup.status
-            except NetworkPolicyUnavailable:
-                await scan.emit({"type": "error", "message": "The sandbox provider wouldn't lock the network "
-                                 "down, so we didn't run anything. Nothing was executed."})
-            except SandboxError as error:
-                await scan.emit({"type": "error", "message": f"Couldn't create the sandbox ({error.stage})."})
-            finally:
-                await daytona.close()
+            diff = release_diff(reports[0], reports[1])
+            diff.update({"old": scan.versions[0][0], "new": scan.versions[1][0]})
+            scan.report = {"mode": "compare", "target": scan.target.name, "diff": diff, "reports": reports}
+            await scan.emit({"type": "compare", "diff": diff})
+        elif scan.mode == "fix":
+            from .scan import run_fix
+
+            scan.report = await in_sandbox(scan, scan.emit, lambda box, emit, live: run_fix(
+                box, scan.target, analyst, emit, scan.before or {}, network_ready=live, allow_transparent=live))
         else:
-            from .sandbox.local import LocalBox
-
-            box = LocalBox(tempfile.mkdtemp(prefix="saferun-local-"))
-            try:
-                scan.report = await _scan(box, scan, analyst, network_ready=False)
-            finally:
-                await box.close()
+            scan.report = await in_sandbox(scan, scan.emit, lambda box, emit, live: _run_scan(
+                box, scan.target, analyst, emit, live, interactive=True, stop=scan.stop))
     except Exception as error:  # noqa: BLE001 - always tell the page something
         await scan.emit({"type": "error", "message": f"The check stopped unexpectedly ({type(error).__name__})."})
     finally:
@@ -159,14 +196,44 @@ async def run(scan: Scan) -> None:
         await scan.emit({"type": "end"})
 
 
-async def _scan(box: Any, scan: Scan, analyst: Analyst, *, network_ready: bool) -> dict:
-    from .scan import run_fix, run_scan
+async def _run_scan(box, target, analyst, emit, live, *, interactive, stop):
+    from .scan import run_scan
 
-    if scan.mode == "fix":
-        return await run_fix(box, scan.target, analyst, scan.emit, scan.before or {},
-                             network_ready=network_ready, allow_transparent=network_ready)
-    return await run_scan(box, scan.target, analyst, scan.emit, interactive=True, stop=scan.stop,
-                          network_ready=network_ready, allow_transparent=network_ready)
+    return await run_scan(box, target, analyst, emit, interactive=interactive, stop=stop,
+                          network_ready=live, allow_transparent=live)
+
+
+async def in_sandbox(scan: Scan, emit, work) -> dict | None:
+    """Run ``work(box, emit, live)`` in a fresh sandbox that is deleted afterwards."""
+    if scan.runner != "live":
+        from .sandbox.local import LocalBox
+
+        box = LocalBox(tempfile.mkdtemp(prefix="saferun-local-"))
+        try:
+            return await work(box, emit, False)
+        finally:
+            await box.close()
+    from .sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError
+
+    daytona = Daytona()
+    report = None
+    try:
+        await emit({"type": "stage", "stage": "sandbox", "state": "running", "note": "Creating a fresh sandbox"})
+        async with daytona.sandbox(label=scan.mode, network="registries",
+                                   allow_provider_default=True) as (box, cleanup):
+            await emit({"type": "stage", "stage": "sandbox", "state": "done", "note": ""})
+            report = await work(box, emit, True)
+        await emit({"type": "cleanup", "status": cleanup.status, "sandbox_id": cleanup.sandbox_id})
+        if report is not None:
+            report["cleanup"] = cleanup.status
+    except NetworkPolicyUnavailable:
+        await emit({"type": "error", "message": "The sandbox provider wouldn't lock the network down, "
+                    "so we didn't run anything. Nothing was executed."})
+    except SandboxError as error:
+        await emit({"type": "error", "message": f"Couldn't create the sandbox ({error.stage})."})
+    finally:
+        await daytona.close()
+    return report
 
 
 def _forget_old() -> None:
@@ -225,6 +292,31 @@ async def fix_scan(scan_id: str, request: Request) -> dict:
     SCANS[scan.id] = scan
     asyncio.create_task(run(scan))
     return {"id": scan.id, "parent": before.id, "mode": "fix"}
+
+
+@app.post("/api/compare", status_code=201)
+async def compare_versions(body: CompareRequest, request: Request) -> dict:
+    """Feature C: run two releases the same way and report what behaviour is new."""
+    cfg = settings()
+    if cfg["disabled"]:
+        raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
+    try:
+        target, runner, versions = resolve_versions(body, cfg)
+    except IntakeError as error:
+        raise HTTPException(400, str(error)) from error
+    _admit(request, cfg)
+    _forget_old()
+    scan = Scan(uuid.uuid4().hex[:12], target, runner, mode="compare", versions=versions)
+    SCANS[scan.id] = scan
+    asyncio.create_task(run(scan))
+    return {"id": scan.id, "mode": "compare", "old": body.old, "new": body.new}
+
+
+@app.get("/api/demos/{name}/versions")
+async def list_demo_versions(name: str) -> dict:
+    if not re.fullmatch(r"[a-z0-9-]{1,40}", name):
+        raise HTTPException(404, "No such demo.")
+    return {"versions": sorted(demo_versions(name))}
 
 
 def _get(scan_id: str) -> Scan:

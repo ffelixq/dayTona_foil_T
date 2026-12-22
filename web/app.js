@@ -22,6 +22,14 @@ async function loadConfig() {
       b.onclick = () => { $("target").value = `demo:${name}`; start(); };
       box.append(b);
     }
+    for (const name of cfg.demos) {
+      const vs = await fetch(`/api/demos/${name}/versions`).then((r) => r.json()).catch(() => ({ versions: [] }));
+      if (vs.versions.length < 2) continue;
+      const [oldV, newV] = vs.versions.slice(-2);
+      const b = el("button", null, `${name} ${oldV} → ${newV}`); b.type = "button";
+      b.onclick = () => { $("cmp-target").value = `demo:${name}`; $("cmp-old").value = oldV; $("cmp-new").value = newV; startCompare(); };
+      $("cmp-demos").append(el("span", "mono dim", "Or try a demo:"), b);
+    }
   }
 }
 
@@ -227,3 +235,66 @@ function proof(r) {
   $("proof-note").textContent = "Re-run in a new sandbox with new fake secrets. " +
     (fix.ai ? "Patch written by AI; the before and after verdicts come from fixed rules." : "Patch from the offline test helper, not the AI.");
 }
+
+// ---- Feature C: release watch
+let cmpSource = null;
+async function startCompare(e) {
+  if (e) e.preventDefault();
+  $("cmp-error").textContent = ""; $("cmp-go").disabled = true;
+  const body = { target: $("cmp-target").value, old: $("cmp-old").value.trim(), new: $("cmp-new").value.trim() };
+  try {
+    const res = await fetch("/api/compare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.detail || "Couldn't start the comparison.");
+    beginCompare(out.id, body);
+  } catch (err) { $("cmp-error").textContent = err.message; } finally { $("cmp-go").disabled = false; }
+}
+
+function beginCompare(id, body) {
+  $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
+  $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
+  for (const side of ["old", "new"]) {
+    $(`cmp-${side}-h`).textContent = `${body.target.replace("demo:", "")} ${body[side]}`;
+    $(`cmp-${side}-stages`).replaceChildren(); $(`cmp-${side}-count`).textContent = "Waiting…";
+  }
+  const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
+  if (cmpSource) cmpSource.close();
+  cmpSource = new EventSource(`/api/scans/${id}/events`);
+  cmpSource.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    const side = msg.version ? sideOf(msg.version) : null;
+    if (msg.type === "stage" && side) {
+      const host = $(`cmp-${side}-stages`);
+      let pill = host.querySelector(`[data-stage="${msg.stage}"]`);
+      if (!pill) { pill = el("span", "stage", STAGES[msg.stage] || msg.stage); pill.dataset.stage = msg.stage; host.append(pill); }
+      pill.className = `stage ${msg.state}`;
+    } else if (msg.type === "event" && side) {
+      counts[side] = (counts[side] || 0) + 1;
+      $(`cmp-${side}-count`).textContent = `${counts[side]} things seen · latest: ${msg.event.says}`;
+    } else if (msg.type === "compare") {
+      showDiff(msg.diff);
+    } else if (msg.type === "error") {
+      $("cmp-title").textContent = msg.message;
+    } else if (msg.type === "end") { cmpSource.close(); }
+  };
+}
+
+function showDiff(d) {
+  $("cmp-result").hidden = false;
+  $("cmp-result").className = `verdict ${d.verdict === "riskier" ? "malicious" : d.verdict === "safer" ? "safe" : ""}`;
+  $("cmp-old-l").textContent = d.old; $("cmp-new-l").textContent = d.new;
+  for (const [id, st] of [["cmp-old-b", d.old_status], ["cmp-new-b", d.new_status]]) {
+    $(id).className = `badge mono ${st}`; $(id).textContent = LABEL[st] || st;
+  }
+  $("cmp-headline").textContent = d.verdict === "riskier" ? `Don't update: ${d.new} does risky things ${d.old} didn't`
+    : d.verdict === "safer" ? `${d.new} dropped risky behaviour` : "No new risky behaviour in the update";
+  const add = $("cmp-added"); add.replaceChildren();
+  for (const x of d.added) { const li = el("li", x.level === "info" ? "" : "bad"); li.append(el("span", `lvl ${x.level}`, x.level === "info" ? "new" : x.level), el("span", null, `New in ${d.new}: ${x.text}`)); add.append(li); }
+  const rem = $("cmp-removed"); rem.replaceChildren();
+  for (const x of d.removed) rem.append(el("li", "ok", `Gone in ${d.new}: ${x.text}`));
+  $("cmp-same").textContent = `${d.same} behaviour(s) the same in both. Each version ran in its own fresh sandbox with the same fake secrets and the same clicks.`;
+  $("compare").scrollIntoView({ behavior: "smooth" });
+}
+
+$("cmp-form").addEventListener("submit", startCompare);
+$("cmp-again").onclick = () => { if (cmpSource) cmpSource.close(); $("compare").hidden = true; $("intro").hidden = false; };

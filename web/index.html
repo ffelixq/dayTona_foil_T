@@ -32,6 +32,37 @@
       <div class="demos" id="demos"></div>
       <p class="error" id="start-error" role="alert"></p>
     </form>
+    <form id="cmp-form" class="start cmp" autocomplete="off">
+      <label class="mono" for="cmp-target">Release watch: did an update add something sneaky?</label>
+      <div class="row">
+        <input id="cmp-target" placeholder="npm:package  ·  pip:package  ·  GitHub repo" required maxlength="300">
+        <input id="cmp-old" class="ver" placeholder="old version" required maxlength="64" aria-label="Old version">
+        <input id="cmp-new" class="ver" placeholder="new version" required maxlength="64" aria-label="New version">
+        <button type="submit" id="cmp-go" class="ghost">Compare</button>
+      </div>
+      <div class="demos" id="cmp-demos"></div>
+      <p class="error" id="cmp-error" role="alert"></p>
+    </form>
+  </section>
+
+  <section class="compare" id="compare" hidden>
+    <h2 class="cmp-title" id="cmp-title"></h2>
+    <div class="cmp-grid">
+      <div class="panel"><h3 id="cmp-old-h"></h3><div class="stages" id="cmp-old-stages"></div><p class="mono dim" id="cmp-old-count"></p></div>
+      <div class="panel"><h3 id="cmp-new-h"></h3><div class="stages" id="cmp-new-stages"></div><p class="mono dim" id="cmp-new-count"></p></div>
+    </div>
+    <div class="verdict" id="cmp-result" hidden>
+      <div class="proof-row">
+        <div class="side"><span class="mono dim" id="cmp-old-l"></span><span class="badge mono" id="cmp-old-b"></span></div>
+        <span class="arrow" aria-hidden="true">→</span>
+        <div class="side"><span class="mono dim" id="cmp-new-l"></span><span class="badge mono" id="cmp-new-b"></span></div>
+      </div>
+      <h2 id="cmp-headline"></h2>
+      <ul class="checks" id="cmp-added"></ul>
+      <ul class="checks" id="cmp-removed"></ul>
+      <p class="mono dim small" id="cmp-same"></p>
+    </div>
+    <div class="again"><button id="cmp-again" class="ghost">Check something else</button></div>
   </section>
 
   <section class="stages" id="stages" hidden aria-label="Progress"></section>

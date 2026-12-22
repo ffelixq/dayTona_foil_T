@@ -668,3 +668,56 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
 
 def dumps(report: dict) -> str:
     return json.dumps(report, indent=2, default=str)
+
+
+# ---------------------------------------------------------------------- feature C: release watch
+
+def behaviours(report: dict) -> dict[str, dict]:
+    """Reduce a run to version-independent behaviours, so two releases can be compared."""
+    labels = {b["key"]: b["label"] for b in report.get("bait", [])}
+    out: dict[str, dict] = {}
+
+    def add(key: str, text: str, event: dict, level: str) -> None:
+        if key not in out:
+            out[key] = {"key": key, "text": text, "level": level, "phase": event.get("phase"), "evidence": []}
+        out[key]["evidence"].append(event.get("id"))
+
+    for e in report.get("events", []):
+        kind, target = e.get("kind"), str(e.get("target", ""))
+        host = (e.get("host") or target).split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
+        for leak in e.get("leaks") or []:
+            add(f"leak:{leak}:{host}", f"Sends {labels.get(leak, leak)} to {host}", e, "malicious")
+        if kind == "file_read" and (e.get("bait") or e.get("sensitive")):
+            name = labels.get(e.get("bait"), target)
+            add(f"read:{name}", f"Opens {name}", e, "suspicious")
+        elif kind == "file_delete" and e.get("bait"):
+            add(f"delete:{e['bait']}", f"Deletes {labels.get(e['bait'], target)}", e, "malicious")
+        elif kind in ("connect", "send", "dns") and not e.get("local") and not e.get("leaks"):
+            add(f"net:{host}", f"Contacts {host}", e, "suspicious" if e.get("phase") == "install" else "info")
+        elif kind == "exec":
+            words = target.split()
+            if len(words) > 2 and words[0].rsplit("/", 1)[-1] in ("sh", "bash") and words[1] == "-c":
+                continue  # a shell wrapper; the command it runs is its own event
+            program = words[0].rsplit("/", 1)[-1] if words else ""
+            script = next((w for w in words[1:] if not w.startswith("-")), "")
+            add(f"exec:{e.get('phase')}:{program} {script}".strip(),
+                f"Runs {program} {script}".strip() + (" during install" if e.get("phase") == "install" else ""),
+                e, "info")
+    return out
+
+
+def release_diff(old: dict, new: dict) -> dict:
+    a, b = behaviours(old), behaviours(new)
+    for found in (a, b):  # contact with a host already reported as a leak says nothing new
+        leaked = {k.rsplit(":", 1)[-1] for k in found if k.startswith("leak:")}
+        for k in [k for k in found if k.startswith("net:") and k[4:] in leaked]:
+            del found[k]
+    added = [b[k] for k in b if k not in a]
+    removed = [a[k] for k in a if k not in b]
+    order = {"malicious": 0, "suspicious": 1, "info": 2}
+    added.sort(key=lambda x: order[x["level"]])
+    removed.sort(key=lambda x: order[x["level"]])
+    worse = any(x["level"] != "info" for x in added)
+    return {"old_status": old.get("status"), "new_status": new.get("status"), "added": added, "removed": removed,
+            "same": len([k for k in b if k in a]), "verdict": "riskier" if worse else
+            ("safer" if any(x["level"] != "info" for x in removed) else "same")}
