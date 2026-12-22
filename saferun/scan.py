@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ class Session:
     events: list[dict] = field(default_factory=list)
     transparent: bool = False
     network_mode: str = "unknown"
+    visits: list = field(default_factory=list)
     proxy_offset: int = 0
     proxy_id: int = 1
     notes: list[str] = field(default_factory=list)
@@ -100,7 +102,7 @@ async def prepare(s: Session) -> None:
     s.home = (await s.sh('printf %s "$HOME"')).output.strip() or "/home/daytona"
     s.project = s.home.rstrip("/") + "/project"
     await s.sh(f"rm -rf {WORK} && mkdir -p {WORK}")
-    files = {f"{WORK}/{name}": (INBOX / name).read_bytes() for name in ("egress.py", "setup.sh")}
+    files = {f"{WORK}/{name}": (INBOX / name).read_bytes() for name in ("egress.py", "setup.sh", "exercise.py")}
     await s.box.upload(files)
     bundle = (await s.sh(f"sh {WORK}/setup.sh {WORK}", timeout=60)).output.strip().splitlines()[-1:]
     bundle_path = bundle[0] if bundle and bundle[0].endswith(".crt") else ""
@@ -397,80 +399,223 @@ async def watch_until(watcher: Watcher, done: Callable[[], Awaitable[bool]], lim
 async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
                    interactive: bool = False, stop: asyncio.Event | None = None,
                    network_ready: bool = True, allow_transparent: bool = True) -> dict:
-    """Run a full check in an already created sandbox. Returns the report."""
+    """Feature A: run a full check in an already created sandbox. Returns the report."""
     s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
     started = time.monotonic()
-    run_completed, monitoring_ok = False, True
-
-    await s.stage("prepare", "running", "Setting up the disposable sandbox")
-    await prepare(s)
-    await s.stage("prepare", "done")
-
-    await s.stage("fetch", "running", f"Downloading {target.label} (nothing runs yet)")
-    if not await fetch(s):
-        await s.stage("fetch", "failed", "Couldn't download it. Check the link is public.")
+    if not await setup_and_fetch(s):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started)
-    await s.stage("fetch", "done")
 
     await s.stage("promise", "running", "Reading what it claims to do")
     promise, promise_ai = await analyst.promise(s.readme, s.manifests)
     await emit({"type": "promise", "promise": promise, "ai": promise_ai})
     await s.stage("promise", "done")
 
+    if not await lockdown(s, network_ready):
+        return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise,
+                            promise_ai=promise_ai)
+    watcher = Watcher(s)
+    installed = await install(s, watcher)
+    plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
+    plan = plan or default_plan(s)
+    run_completed = await run_it(s, watcher, plan, installed, interactive=interactive, stop=stop)
+    return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started,
+                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai)
+
+
+async def setup_and_fetch(s: Session) -> bool:
+    await s.stage("prepare", "running", "Setting up the disposable sandbox")
+    await prepare(s)
+    await s.stage("prepare", "done")
+    await s.stage("fetch", "running", f"Downloading {s.target.label} (nothing runs yet)")
+    if not await fetch(s):
+        await s.stage("fetch", "failed", "Couldn't download it. Check the link is public.")
+        return False
+    await s.stage("fetch", "done")
+    return True
+
+
+async def lockdown(s: Session, network_ready: bool) -> bool:
+    """Cut the internet, plant bait, start the trap. False means stop: nothing may run."""
     await s.stage("lockdown", "running", "Cutting off the internet and planting fake secrets")
     s.network_mode = await lock_network(s) if network_ready else "local"
     if s.network_mode == "open":
-        if target.kind != "local":
+        if s.target.kind != "local":
             await s.stage("lockdown", "failed", "We couldn't cut off the internet, so we stopped before "
                           "running anything. Nothing was executed.")
             s.notes.append("The sandbox's internet couldn't be locked, so the code was downloaded but never run.")
-            return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise,
-                                promise_ai=promise_ai)
+            return False
         s.notes.append("The internet couldn't be fully locked for this demo. It is SafeRun's own demo project "
                        "and only talks to made-up .example addresses, so it ran with the traffic trap only.")
     await plant_bait(s)
     await start_trap(s)
     await s.stage("lockdown", "done")
+    return True
 
-    watcher = Watcher(s)
+
+async def install(s: Session, watcher: "Watcher") -> bool:
     await s.stage("install", "running", "Installing it while we watch")
     log = watcher.add("install")
     await s.background(install_command(s), log, f"{WORK}/install.done", f"{WORK}/install.out")
     installed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/install.done"), INSTALL_LIMIT_S)
     await s.stage("install", "done" if installed else "failed",
                   "" if installed else "Installation didn't finish in time")
+    return installed
 
+
+async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *, interactive: bool,
+                 stop: asyncio.Event | None) -> bool:
     await s.stage("run", "running", "Starting it")
-    plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
-    plan = plan or default_plan(s)
     log = watcher.add("run")
     start = plan.get("start") or plan.get("try") or ""
+    run_completed = installed
     if not start:
         s.notes.append("We couldn't work out how to start it, so only installation was watched.")
-        run_completed = installed
     elif plan.get("kind") == "web" and plan.get("port"):
         port = plan["port"]
         s.env["PORT"] = str(port)
         await s.background(start, log, f"{WORK}/run.done", f"{WORK}/run.out")
         up = await watch_until(watcher, lambda: _port_open(s, port), 45)
         if up:
-            url = await box.preview_url(port, seconds=RUN_LIMIT_S + 120)
-            await emit({"type": "preview", "url": url, "port": port})
-            await s.stage("run", "running", "It's running. Try it, then press Finish.")
-            async def stopped() -> bool:
-                return bool(stop and stop.is_set())
-            await watch_until(watcher, stopped, RUN_LIMIT_S if interactive else 20)
+            if interactive:
+                url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
+                await s.emit({"type": "preview", "url": url, "port": port})
+                await s.stage("run", "running", "It's running. Try it, then press Finish.")
+
+                async def stopped() -> bool:
+                    return bool(stop and stop.is_set())
+                await watch_until(watcher, stopped, RUN_LIMIT_S)
+            else:
+                await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
+                await exercise(s, port)
+                await watch_until(watcher, _never, 6)
             run_completed = True
         else:
             s.notes.append("The app didn't open its web page, so we watched its start-up only.")
-            run_completed = installed
     else:
         command = plan.get("try") or start
         await s.background(command, log, f"{WORK}/run.done", f"{WORK}/run.out")
         run_completed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/run.done"), CLI_LIMIT_S) or installed
     await s.stage("run", "done")
-    return await finish(s, run_completed=run_completed, monitoring_ok=monitoring_ok, started=started,
-                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai)
+    return run_completed
+
+
+async def _never() -> bool:
+    return False
+
+
+async def exercise(s: Session, port: int) -> list[dict]:
+    """Visit the app's pages and submit its forms with sample values, from inside the sandbox."""
+    out = (await s.sh(f"python3 {WORK}/exercise.py {int(port)} 8", timeout=90, env={"HOME": s.home})).output
+    try:
+        visits = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        visits = []
+    s.visits = visits
+    await s.emit({"type": "visits", "visits": visits})
+    return visits
+
+
+# ---------------------------------------------------------------------- feature B: fix and prove
+
+async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before: dict, *,
+                  network_ready: bool = True, allow_transparent: bool = True) -> dict:
+    """Feature B: ask the AI for a minimal patch, apply it in a fresh sandbox and re-run the same
+    check with new fake secrets. The report's "fix" block compares before and after."""
+    s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
+    started = time.monotonic()
+    promise = before.get("promise") or {}
+    plan = before.get("plan") or None
+    if not await setup_and_fetch(s):
+        return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise)
+
+    await s.stage("patch", "running", "Asking the AI for the smallest fix")
+    files = await suspect_files(s, before)
+    bad = [f for f in before.get("findings", []) if f.get("severity") in ("malicious", "suspicious")]
+    edits, patch_ai = await analyst.patch(files, bad) if files and bad else ([], False)
+    if not edits:
+        await s.stage("patch", "failed", "The AI couldn't suggest a safe fix for this one.")
+        s.notes.append("No fix was applied, so there was nothing to prove.")
+        return await finish(s, run_completed=False, monitoring_ok=True, started=started, promise=promise,
+                            extra={"fix": {"applied": False, "edits": [], "ai": patch_ai}})
+    changed = apply_edits(files, edits)
+    await box.upload({f"{s.project}/{path}": text.encode() for path, text in changed.items()})
+    shown = [{"path": e["path"], "why": e["why"], "diff": unified(files[e["path"]], changed[e["path"]], e["path"])}
+             for e in edits]
+    await emit({"type": "patch", "edits": shown})
+    await s.stage("patch", "done", f"Applied {len(edits)} change(s). Re-running with new fake secrets")
+
+    if not await lockdown(s, network_ready):
+        return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise)
+    watcher = Watcher(s)
+    installed = await install(s, watcher)
+    plan = plan or default_plan(s)
+    run_completed = await run_it(s, watcher, plan, installed, interactive=False, stop=None)
+    after = decide(s.events, promise, run_completed=run_completed, monitoring_ok=True,
+                   labels={i.key: i.label for i in s.kit.items}).as_dict()
+    comparison = compare(before, after, run_completed=run_completed)
+    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "app_works": app_works(s)})
+    return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started, promise=promise,
+                        plan=plan, extra={"fix": comparison})
+
+
+SCRIPT_ARG = re.compile(r"(?:^|\s)(?:node|python3?|sh|bash|deno|bun)\s+(?:-\S+\s+)*([A-Za-z0-9_./<>-]+\.(?:m?js|cjs|ts|py|sh))")
+
+
+async def suspect_files(s: Session, before: dict, limit: int = 8) -> dict[str, str]:
+    """The project files the AI needs to see: scripts the bad events ran, plus the manifests that run them."""
+    paths: list[str] = []
+    for event in before.get("events", []):
+        if event.get("kind") == "exec":
+            for match in SCRIPT_ARG.finditer(event.get("target", "")):
+                path = match.group(1).replace("<project>/", "")
+                if not path.startswith(("/", "~", "..")) and ".." not in path:
+                    paths.append(path)
+    paths += ["package.json", "setup.py", "pyproject.toml"]
+    files: dict[str, str] = {}
+    for path in dict.fromkeys(paths):
+        out = await s.sh(f"cd {shlex.quote(s.project)} && [ -f {shlex.quote(path)} ] && head -c 12000 {shlex.quote(path)}")
+        if out.exit_code == 0 and out.output.strip():
+            files[path] = out.output
+        if len(files) >= limit:
+            break
+    return files
+
+
+def apply_edits(files: dict[str, str], edits: list[dict]) -> dict[str, str]:
+    changed: dict[str, str] = {}
+    for edit in edits:
+        text = changed.get(edit["path"], files[edit["path"]])
+        if text.count(edit["find"]) == 1:
+            changed[edit["path"]] = text.replace(edit["find"], edit["replace"], 1)
+    return changed
+
+
+def unified(old: str, new: str, path: str) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{path}", f"b/{path}", n=2))[:6000]
+
+
+def compare(before: dict, after: dict, *, run_completed: bool) -> dict:
+    """Which of the original problems are gone, which remain, and anything new."""
+    def bad(report: dict) -> list[dict]:
+        return [f for f in report.get("findings", []) if f.get("severity") in ("malicious", "suspicious")]
+
+    after_titles = {f["title"] for f in bad(after)}
+    before_titles = {f["title"] for f in bad(before)}
+    fixed = [f["title"] for f in bad(before) if f["title"] not in after_titles]
+    remaining = [f["title"] for f in bad(before) if f["title"] in after_titles]
+    new = [f["title"] for f in bad(after) if f["title"] not in before_titles]
+    return {"before": before.get("status"), "after": after.get("status"), "fixed": fixed, "remaining": remaining,
+            "new": new, "proved": bool(fixed) and not remaining and not new and run_completed}
+
+
+def app_works(s: Session) -> dict | None:
+    visits = getattr(s, "visits", None)
+    if not visits:
+        return None
+    ok = sum(1 for v in visits if 200 <= int(v.get("status") or 0) < 400)
+    return {"ok": ok, "total": len(visits)}
 
 
 def default_plan(s: Session) -> dict:
@@ -499,7 +644,7 @@ async def _port_open(s: Session, port: int) -> bool:
 
 async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, started: float,
                  promise: dict | None = None, promise_ai: bool = False, plan: dict | None = None,
-                 plan_ai: bool = False) -> dict:
+                 plan_ai: bool = False, extra: dict | None = None) -> dict:
     await s.stage("verdict", "running", "Deciding and explaining")
     labels = {item.key: item.label for item in s.kit.items} if s.kit else {}
     verdict = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitoring_ok, labels=labels)
@@ -513,6 +658,9 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
         "bait": [{"key": i.key, "label": i.label, "path": s.kit.resolve(i.path).replace(s.home, "~", 1)}
                  for i in s.kit.items] if s.kit else [],
     })
+    report.update(extra or {})
+    if s.visits:
+        report["visits"] = s.visits
     await s.stage("verdict", "done")
     await s.emit({"type": "verdict", "report": report})
     return report

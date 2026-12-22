@@ -69,6 +69,9 @@ class Scan:
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     done: bool = False
     created: float = field(default_factory=time.time)
+    mode: str = "scan"          # scan | fix
+    before: dict | None = None  # for a fix: the report being fixed
+    parent: str | None = None
 
     async def emit(self, message: dict) -> None:
         message = {"seq": len(self.messages), **message}
@@ -157,8 +160,11 @@ async def run(scan: Scan) -> None:
 
 
 async def _scan(box: Any, scan: Scan, analyst: Analyst, *, network_ready: bool) -> dict:
-    from .scan import run_scan
+    from .scan import run_fix, run_scan
 
+    if scan.mode == "fix":
+        return await run_fix(box, scan.target, analyst, scan.emit, scan.before or {},
+                             network_ready=network_ready, allow_transparent=network_ready)
     return await run_scan(box, scan.target, analyst, scan.emit, interactive=True, stop=scan.stop,
                           network_ready=network_ready, allow_transparent=network_ready)
 
@@ -184,17 +190,41 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
         target, runner = resolve_target(body.target, cfg)
     except IntakeError as error:
         raise HTTPException(400, str(error)) from error
-    if _running >= cfg["max_running"]:
-        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.")
-    ip = request.client.host if request.client else "unknown"
-    if _rate_limited(ip, cfg):
-        raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
+    _admit(request, cfg)
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], target, runner)
     SCANS[scan.id] = scan
     asyncio.create_task(run(scan))
     return {"id": scan.id, "target": {"kind": target.kind, "name": target.name, "url": target.url
                                        if target.kind != "local" else f"demo:{target.name}"}, "runner": runner}
+
+
+def _admit(request: Request, cfg: dict) -> None:
+    if cfg["disabled"]:
+        raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
+    if _running >= cfg["max_running"]:
+        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.")
+    ip = request.client.host if request.client else "unknown"
+    if _rate_limited(ip, cfg):
+        raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
+
+
+@app.post("/api/scans/{scan_id}/fix", status_code=201)
+async def fix_scan(scan_id: str, request: Request) -> dict:
+    """Feature B: patch what the check caught and re-run it in a fresh sandbox."""
+    before = _get(scan_id)
+    if not before.report or before.report.get("status") not in ("malicious", "suspicious"):
+        raise HTTPException(400, "There's nothing to fix: the check found no problems.")
+    cfg = settings()
+    if not cfg["ai"]:
+        raise HTTPException(503, "Fixing needs the AI, which isn't set up on this server.")
+    _admit(request, cfg)
+    _forget_old()
+    scan = Scan(uuid.uuid4().hex[:12], before.target, before.runner, mode="fix", before=before.report,
+                parent=before.id)
+    SCANS[scan.id] = scan
+    asyncio.create_task(run(scan))
+    return {"id": scan.id, "parent": before.id, "mode": "fix"}
 
 
 def _get(scan_id: str) -> Scan:
@@ -213,7 +243,8 @@ async def finish_scan(scan_id: str) -> dict:
 @app.get("/api/scans/{scan_id}")
 async def get_scan(scan_id: str) -> JSONResponse:
     scan = _get(scan_id)
-    return JSONResponse({"id": scan.id, "done": scan.done, "report": scan.report})
+    return JSONResponse({"id": scan.id, "mode": scan.mode, "parent": scan.parent, "done": scan.done,
+                         "report": scan.report})
 
 
 @app.get("/api/scans/{scan_id}/events")

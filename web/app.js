@@ -6,11 +6,12 @@ const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls)
 const STAGES = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", promise: "Read claims",
   lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
 const DEMO_HINTS = { "sunny-weather": "weather app", "tidy-todo": "to-do app", "quick-stats": "CSV tool" };
-let current = null, source = null, count = 0;
+let current = null, source = null, count = 0, config = null, fixSource = null;
 
 async function loadConfig() {
   const cfg = await fetch("/api/config").then((r) => r.json()).catch(() => null);
   if (!cfg) return;
+  config = cfg;
   $("mode").textContent = cfg.disabled ? "paused" : cfg.live ? "live sandboxes" : cfg.local_demos ? "local demo mode" : "live checks off";
   const box = $("demos");
   if (cfg.demos.length && (cfg.live || cfg.local_demos)) {
@@ -50,6 +51,8 @@ function reset() {
   $("frame-empty").textContent = "The live app appears here once it starts. Command-line tools are run for you instead.";
   $("preview-label").textContent = "waiting to start";
   $("finish").hidden = true; $("result").hidden = true; $("cleanup").textContent = "";
+  $("fixbox").hidden = true; $("fix-live").hidden = true; $("fix-error").textContent = ""; $("fix").disabled = false;
+  $("fix-stages").replaceChildren(); $("diffs").replaceChildren(); $("proof").hidden = true;
 }
 
 function begin(id) {
@@ -139,6 +142,7 @@ function verdict(r) {
   const bait = $("bait"); bait.replaceChildren();
   for (const b of r.bait || []) bait.append(el("li", null, `${b.label} · ${b.path}`));
   for (const n of r.notes || []) list.append(el("li", "dim", n));
+  $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && config && config.ai);
   $("result").hidden = false;
   $("result").scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -155,3 +159,71 @@ $("start").addEventListener("submit", start);
 $("finish").onclick = async () => { $("finish").disabled = true; await fetch(`/api/scans/${current}/finish`, { method: "POST" }); $("finish").disabled = false; };
 $("again").onclick = () => { reset(); $("intro").hidden = false; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
 loadConfig();
+
+// ---- Feature B: fix and prove
+const STAGE_NAMES_FIX = { ...STAGES, patch: "AI patch" };
+
+$("fix").onclick = async () => {
+  $("fix").disabled = true; $("fix-error").textContent = "";
+  const res = await fetch(`/api/scans/${current}/fix`, { method: "POST" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) { $("fix-error").textContent = body.detail || "Couldn't start the fix."; $("fix").disabled = false; return; }
+  $("fix-live").hidden = false;
+  if (fixSource) fixSource.close();
+  fixSource = new EventSource(`/api/scans/${body.id}/events`);
+  fixSource.onmessage = (m) => fixHandle(JSON.parse(m.data));
+};
+
+function fixHandle(msg) {
+  if (msg.type === "stage") {
+    let pill = document.querySelector(`#fix-stages .stage[data-stage="${msg.stage}"]`);
+    if (!pill) { pill = el("span", "stage", STAGE_NAMES_FIX[msg.stage] || msg.stage); pill.dataset.stage = msg.stage; $("fix-stages").append(pill); }
+    pill.className = `stage ${msg.state}`;
+    let line = $("fix-note");
+    if (!line) { line = el("div", "stage-note"); line.id = "fix-note"; }
+    $("fix-stages").append(line);
+    if (msg.note) line.textContent = msg.note;
+  } else if (msg.type === "patch") {
+    for (const e of msg.edits) $("diffs").append(diffView(e));
+  } else if (msg.type === "verdict") {
+    proof(msg.report);
+  } else if (msg.type === "error") {
+    $("fix-error").textContent = msg.message;
+  } else if (msg.type === "end") {
+    fixSource.close();
+  }
+}
+
+function diffView(edit) {
+  const box = el("div", "diff");
+  const head = el("div", "diff-head");
+  head.append(el("span", "mono", edit.path), el("span", "dim", edit.why || ""));
+  const pre = el("pre");
+  for (const line of (edit.diff || "").split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    const cls = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "hunk" : "";
+    pre.append(el("span", cls, line + "\n"));
+  }
+  box.append(head, pre);
+  return box;
+}
+
+const LABEL = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" };
+function proof(r) {
+  const fix = r.fix || {};
+  $("proof").hidden = false;
+  if ($("fix-note")) $("fix-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
+  const b = $("proof-before"), a = $("proof-after");
+  b.className = `badge mono ${fix.before || ""}`; b.textContent = LABEL[fix.before] || "–";
+  a.className = `badge mono ${r.status}`; a.textContent = LABEL[r.status] || r.status;
+  $("proof-headline").textContent = !fix.applied ? "No fix was applied"
+    : fix.proved ? "Fixed and proved: nothing leaked on the re-run" : "The fix didn't fully work";
+  const list = $("proof-list"); list.replaceChildren();
+  for (const t of fix.fixed || []) list.append(el("li", "ok", `No longer happens: ${t}`));
+  for (const t of fix.remaining || []) list.append(el("li", "bad", `Still happens: ${t}`));
+  for (const t of fix.new || []) list.append(el("li", "bad", `New on the re-run: ${t}`));
+  if (fix.app_works) list.append(el("li", fix.app_works.ok === fix.app_works.total ? "ok" : "bad",
+    `The app still works: ${fix.app_works.ok} of ${fix.app_works.total} pages loaded`));
+  $("proof-note").textContent = "Re-run in a new sandbox with new fake secrets. " +
+    (fix.ai ? "Patch written by AI; the before and after verdicts come from fixed rules." : "Patch from the offline test helper, not the AI.");
+}

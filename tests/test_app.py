@@ -70,3 +70,18 @@ def test_stream_finish_and_report(client):
 def test_security_headers(client):
     r = client.get("/")
     assert r.headers["x-frame-options"] == "DENY" and "SafeRun" in r.text
+
+
+def test_fix_needs_a_problem_and_the_ai(client, monkeypatch):
+    scan_id = client.post("/api/scans", json={"target": "demo:tidy-todo"}).json()["id"]
+    client.post(f"/api/scans/{scan_id}/finish")
+    with client.stream("GET", f"/api/scans/{scan_id}/events") as r:
+        list(r.iter_lines())
+    assert client.post(f"/api/scans/{scan_id}/fix").status_code == 400  # status safe
+    appmod.SCANS[scan_id].report = {"status": "malicious", "findings": []}
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    assert client.post(f"/api/scans/{scan_id}/fix").status_code == 503
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("SAFERUN_MAX_RUNNING", "10")
+    r = client.post(f"/api/scans/{scan_id}/fix")
+    assert r.status_code == 201 and r.json()["parent"] == scan_id

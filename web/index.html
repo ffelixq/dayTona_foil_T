@@ -77,6 +77,30 @@
         <ul class="bait mono" id="bait"></ul>
       </div>
     </div>
+    <div class="fixbox panel" id="fixbox" hidden>
+      <div class="panel-head">
+        <div>
+          <h3>Fix it and prove it</h3>
+          <p class="dim small-body">The AI writes the smallest patch that removes what we caught. SafeRun applies it in a brand-new sandbox with new fake secrets, runs the same test again and shows whether anything still leaks.</p>
+        </div>
+        <button id="fix" class="ghost primary">Fix and re-run</button>
+      </div>
+      <p class="error" id="fix-error" role="alert"></p>
+      <div id="fix-live" hidden>
+        <div class="stages" id="fix-stages"></div>
+        <div id="diffs"></div>
+        <div class="proof" id="proof" hidden>
+          <div class="proof-row">
+            <div class="side"><span class="mono dim">Before</span><span class="badge mono" id="proof-before"></span></div>
+            <span class="arrow" aria-hidden="true">→</span>
+            <div class="side"><span class="mono dim">After the fix</span><span class="badge mono" id="proof-after"></span></div>
+          </div>
+          <h3 id="proof-headline"></h3>
+          <ul class="checks" id="proof-list"></ul>
+          <p class="mono dim small" id="proof-note"></p>
+        </div>
+      </div>
+    </div>
     <div class="again"><button id="again" class="ghost">Check something else</button> <span class="mono dim" id="cleanup"></span></div>
   </section>
 </main>
