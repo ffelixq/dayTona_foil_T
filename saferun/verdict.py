@@ -128,6 +128,9 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
         if promise.get("network") == "none" or during_install:
             why = "during installation" if during_install else "but says it works offline"
             findings.append(Finding("suspicious", f"Tried to contact {host} {why}", ids, False, group[0].get("phase")))
+        elif promise.get("network") == "internet":
+            findings.append(Finding("info", f"Contacted {host}; its description says it uses the internet "
+                                    "(for example to send usage data)", ids, True, group[0].get("phase")))
         else:
             findings.append(Finding("info", f"Contacted {host}, which its description doesn't mention",
                                     ids, None, group[0].get("phase")))

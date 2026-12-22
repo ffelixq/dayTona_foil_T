@@ -19,6 +19,7 @@ Network plan (fail closed):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shlex
@@ -115,6 +116,9 @@ async def prepare(s: Session) -> None:
         "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1", "NODE_USE_ENV_PROXY": "1",
         "npm_config_update_notifier": "false", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
     }
+    base_path = (await s.sh('printf %s "$PATH"')).output.strip() or "/usr/local/bin:/usr/bin:/bin"
+    # Commands the AI suggests (e.g. "quick-stats sample.csv") should find what the install put in place.
+    s.env["PATH"] = f"{s.home}/.venv-saferun/bin:{s.project}/node_modules/.bin:{base_path}"
     if bundle_path:
         s.env.update({"SSL_CERT_FILE": bundle_path, "REQUESTS_CA_BUNDLE": bundle_path, "CURL_CA_BUNDLE": bundle_path,
                       "NODE_EXTRA_CA_CERTS": f"{WORK}/ca/ca.crt", "PIP_CERT": bundle_path})
@@ -711,6 +715,12 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
         "bait": [{"key": i.key, "label": i.label, "path": s.kit.resolve(i.path).replace(s.home, "~", 1)}
                  for i in s.kit.items] if s.kit else [],
     })
+    report["logs"] = {}
+    for name in ("install", "run"):
+        with contextlib.suppress(Exception):
+            out = (await s.sh(f"tail -c 3000 {WORK}/{name}.out 2>/dev/null", timeout=20)).output
+            if out.strip():
+                report["logs"][name] = out
     report.update(extra or {})
     if s.visits:
         report["visits"] = s.visits

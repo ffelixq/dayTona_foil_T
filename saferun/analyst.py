@@ -109,7 +109,8 @@ class Analyst:
         system = ("You read a software project's description and say what behaviour a user should expect "
                   "when installing and running it. Be literal: only claim what the description supports. "
                   'Return {"summary": one plain sentence of what it says it does, '
-                  '"network": "none"|"local"|"internet", "expected_hosts": [domains it plausibly needs], '
+                  '"network": "none"|"local"|"internet" (internet if it mentions any online feature, telemetry, usage '
+                  'statistics, updates or an API), "expected_hosts": [domains it names or plausibly needs], '
                   '"reads_secrets": true only if its job needs SSH keys, cloud credentials or password files, '
                   '"deletes_files": true only if its job is deleting or cleaning files outside its folder, '
                   '"category": short label such as "weather CLI"}.')
@@ -162,6 +163,7 @@ class Analyst:
                             for e in events if any(e["id"] in f["evidence"] for f in verdict["findings"])][:40]}
         system = ("You explain a security check result to a non-technical person. The status is already decided; "
                   "never change it, never add facts that are not in the data, never promise the tool is 100% safe. "
+                  "Never call the tool safe: a clean result means no concerns were found in this one run. "
                   "Say what it claims to be, what it actually did, why that matters, and one practical next step. "
                   'Return {"headline": at most 14 words, "summary": 2-3 short sentences, '
                   '"next_step": one sentence, "cited": [event ids you relied on]}.')
@@ -174,8 +176,10 @@ class Analyst:
         next_step = _clean(parsed.get("next_step"), 240)
         if not headline or not summary or (verdict["findings"] and not cited and verdict["status"] != "safe"):
             return fallback, False
-        if verdict["status"] != "safe" and re.search(r"\b(100% safe|completely safe|no risk)\b", summary, re.I):
+        if re.search(r"(100% safe|completely safe|totally safe|guaranteed|no risk)", headline + " " + summary, re.I):
             return fallback, False
+        if re.search(r"\bsafe\b", headline, re.I):
+            headline = fallback["headline"]  # one run can't prove a tool safe; keep the standard wording
         return {"headline": headline, "summary": summary, "next_step": next_step or fallback["next_step"],
                 "cited": cited}, True
 

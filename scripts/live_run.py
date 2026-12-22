@@ -57,7 +57,7 @@ async def main(mode, raw, *versions):
     scan = appmod.Scan("scan" + os.urandom(4).hex(), target, runner)
     scan.interactive = False  # no one is clicking, so SafeRun clicks through the app itself
     report = await run(scan)
-    print(json.dumps({k: report.get(k) for k in ("status", "findings", "explanation", "ai", "network", "cleanup", "notes")},
+    print(json.dumps({k: report.get(k) for k in ("status", "findings", "explanation", "ai", "network", "cleanup", "notes", "plan", "logs")},
                      indent=1, default=str)[:4000])
     if mode == "fix" and report.get("status") in ("malicious", "suspicious"):
         fix = appmod.Scan("fix" + os.urandom(4).hex(), target, runner, mode="fix", before=report, parent=scan.id)

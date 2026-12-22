@@ -81,6 +81,12 @@ function handle(msg) {
   if (msg.type === "event") return addEvent(msg.event);
   if (msg.type === "preview") return preview(msg);
   if (msg.type === "promise") return;
+  if (msg.type === "visits") {
+    $("frame-empty").textContent = "SafeRun clicked through the app like a first-time visitor: " +
+      msg.visits.map((v) => `${v.path} (${v.status || "no answer"})`).join(", ");
+    $("preview-label").textContent = "auto-tested";
+    return;
+  }
   if (msg.type === "verdict") return verdict(msg.report);
   if (msg.type === "cleanup") { $("cleanup").textContent = `Sandbox ${msg.status === "deleted" ? "deleted" : "cleanup: " + msg.status}`; return; }
   if (msg.type === "error") { stage({ stage: "verdict", state: "failed", note: msg.message }); return; }
