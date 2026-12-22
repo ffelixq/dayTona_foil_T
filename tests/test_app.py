@@ -1,0 +1,72 @@
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from saferun import app as appmod
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("SAFERUN_LOCAL_DEMOS", "true")
+    monkeypatch.delenv("SAFERUN_LIVE", raising=False)
+    monkeypatch.delenv("SAFERUN_DISABLED", raising=False)
+    appmod.SCANS.clear()
+    appmod.RECENT.clear()
+
+    async def fake_run(scan):
+        await scan.emit({"type": "stage", "stage": "fetch", "state": "running", "note": "x"})
+        await scan.emit({"type": "event", "event": {"id": "E1", "kind": "exec", "target": "<script>", "says": "Ran"}})
+        await scan.stop.wait()
+        scan.report = {"status": "safe"}
+        await scan.emit({"type": "verdict", "report": scan.report})
+        scan.done = True
+        await scan.emit({"type": "end"})
+
+    monkeypatch.setattr(appmod, "run", fake_run)
+    with TestClient(appmod.app) as c:
+        yield c
+
+
+def test_config_lists_demos(client):
+    cfg = client.get("/api/config").json()
+    assert cfg["local_demos"] and "sunny-weather" in cfg["demos"] and cfg["live"] is False
+
+
+def test_pasted_links_refused_without_live_sandboxes(client):
+    r = client.post("/api/scans", json={"target": "https://github.com/a/b"})
+    assert r.status_code == 400 and "switched off" in r.json()["detail"]
+
+
+def test_bad_input_and_unknown_demo(client):
+    assert client.post("/api/scans", json={"target": "rm -rf /"}).status_code == 400
+    assert client.post("/api/scans", json={"target": "demo:nope"}).status_code == 400
+
+
+def test_kill_switch(client, monkeypatch):
+    monkeypatch.setenv("SAFERUN_DISABLED", "1")
+    assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 503
+
+
+def test_rate_limit(client, monkeypatch):
+    monkeypatch.setenv("SAFERUN_PER_IP_PER_HOUR", "1")
+    monkeypatch.setenv("SAFERUN_MAX_RUNNING", "10")
+    assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 201
+    assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 429
+
+
+def test_stream_finish_and_report(client):
+    scan_id = client.post("/api/scans", json={"target": "demo:sunny-weather"}).json()["id"]
+    client.post(f"/api/scans/{scan_id}/finish")
+    with client.stream("GET", f"/api/scans/{scan_id}/events") as r:
+        messages = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+    assert [m["type"] for m in messages] == ["stage", "event", "verdict", "end"]
+    assert [m["seq"] for m in messages] == [0, 1, 2, 3]
+    assert client.get(f"/api/scans/{scan_id}").json()["report"]["status"] == "safe"
+    assert client.get("/api/scans/missing").status_code == 404
+
+
+def test_security_headers(client):
+    r = client.get("/")
+    assert r.headers["x-frame-options"] == "DENY" and "SafeRun" in r.text

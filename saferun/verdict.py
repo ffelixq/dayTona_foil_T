@@ -117,7 +117,10 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
     hosts: dict[str, list[dict]] = {}
     for event in outbound:
         hosts.setdefault(_host(event), []).append(event)
+    leak_hosts = {_host(e) for e in events if e.get("leaks") and e["kind"] in ("send", "dns", "connect")}
     for host, group in hosts.items():
+        if host in leak_hosts:
+            continue  # already reported as a leak to this host
         ids = [e["id"] for e in group if e["id"] not in reported][:5]
         if not ids:
             continue

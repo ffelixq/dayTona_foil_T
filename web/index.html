@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SafeRun · try untrusted code with fake secrets</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◧</span>
+    <span class="name">SafeRun</span>
+    <span class="tag mono">disposable sandbox · fake secrets · live feed</span>
+  </div>
+  <span id="mode" class="mode mono"></span>
+</header>
+
+<main>
+  <section class="intro" id="intro">
+    <h1>Try it before it touches your machine.</h1>
+    <p class="lede">Paste a GitHub repo or package. SafeRun installs it in a throwaway cloud sandbox with the internet cut off and fake secrets planted, lets you use the app, and shows everything it does as it happens.</p>
+    <form id="start" class="start" autocomplete="off">
+      <label class="mono" for="target">Repo or package</label>
+      <div class="row">
+        <input id="target" name="target" placeholder="https://github.com/owner/repo  ·  npm:package  ·  pip:package" required maxlength="300">
+        <button type="submit" id="go">Run it safely</button>
+      </div>
+      <div class="demos" id="demos"></div>
+      <p class="error" id="start-error" role="alert"></p>
+    </form>
+  </section>
+
+  <section class="stages" id="stages" hidden aria-label="Progress"></section>
+
+  <section class="work" id="work" hidden>
+    <div class="panel preview">
+      <div class="panel-head">
+        <h2>The app <span class="mono dim" id="preview-label">waiting to start</span></h2>
+        <button id="finish" class="ghost" hidden>I'm done, give me the verdict</button>
+      </div>
+      <p class="warn mono">⚠ Untrusted code running in a locked sandbox. Don't type real passwords.</p>
+      <div class="frame-wrap" id="frame-wrap">
+        <div class="frame-empty" id="frame-empty">The live app appears here once it starts. Command-line tools are run for you instead.</div>
+        <iframe id="frame" title="The app being tested, running in the sandbox" sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>
+      </div>
+    </div>
+    <div class="panel feed">
+      <div class="panel-head">
+        <h2>What it's doing <span class="mono dim" id="feed-count">0 events</span></h2>
+      </div>
+      <ol class="events" id="events" aria-live="polite"></ol>
+    </div>
+  </section>
+
+  <section class="result" id="result" hidden>
+    <div class="verdict" id="verdict">
+      <span class="badge mono" id="badge"></span>
+      <h2 id="headline"></h2>
+      <p id="summary"></p>
+      <p class="next" id="next"></p>
+      <p class="ai-note mono dim" id="ai-note"></p>
+    </div>
+    <div class="grid">
+      <div class="panel">
+        <h3>What it promised vs what it did</h3>
+        <table class="promise" id="promise"><thead><tr><th>Area</th><th>Its description</th><th>What we saw</th><th>Match</th></tr></thead><tbody></tbody></table>
+        <p class="mono dim small" id="claims"></p>
+      </div>
+      <div class="panel">
+        <h3>Findings</h3>
+        <ul class="findings" id="findings"></ul>
+        <h3>Fake secrets we planted</h3>
+        <ul class="bait mono" id="bait"></ul>
+      </div>
+    </div>
+    <div class="again"><button id="again" class="ghost">Check something else</button> <span class="mono dim" id="cleanup"></span></div>
+  </section>
+</main>
+
+<footer class="mono dim">SafeRun runs every check in a fresh sandbox that is deleted afterwards. A clean result means no concerns in this run, not a guarantee.</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

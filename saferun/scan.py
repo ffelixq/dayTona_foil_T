@@ -162,8 +162,12 @@ async def fetch(s: Session) -> bool:
                             f"-d .saferun-wheels {spec} -q", timeout=120)
         if result.exit_code != 0:
             return False
-    elif t.kind == "local":  # tests and offline demos only (LocalBox)
-        await s.sh(f"mkdir -p {p} && cp -r {shlex.quote(t.url)}/. {p}/")
+    elif t.kind == "local":  # SafeRun's own demo projects, read from this server and uploaded
+        root = Path(t.url)
+        files = {f"{s.project}/{f.relative_to(root)}": f.read_bytes() for f in sorted(root.rglob("*"))
+                 if f.is_file() and "node_modules" not in f.parts}
+        await s.sh(f"mkdir -p {p}")
+        await s.box.upload(files)
     # Dependencies, with install scripts off, while registries are reachable. Python
     # dependencies are read from pyproject.toml here on the server (tomllib), so no
     # project code runs to work them out.

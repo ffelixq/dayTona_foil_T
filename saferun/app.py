@@ -1,0 +1,260 @@
+"""SafeRun web API.
+
+POST /api/scans            start a check   {"target": "<link or npm:/pip:/demo: spec>"}
+GET  /api/scans/{id}/events Server-Sent Events: every stage, event, preview and the verdict
+POST /api/scans/{id}/finish the person is done trying the app; wrap up and decide
+GET  /api/scans/{id}        the report once it exists
+GET  /api/config            what this server can do (live sandboxes, AI, demos)
+
+Runners:
+- live:  a fresh Daytona sandbox per check (SAFERUN_LIVE=true and DAYTONA_API_KEY set)
+- local: SafeRun's own demo projects run on this machine, for development only
+         (SAFERUN_LOCAL_DEMOS=true). Nothing a visitor pastes ever runs locally.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .analyst import Analyst, LLMConfig
+from .intake import IntakeError, Target, parse
+
+ROOT = Path(__file__).resolve().parents[1]
+DEMO_DIR = ROOT / "demo"
+WEB_DIR = ROOT / "web"
+DEMO_NAME = re.compile(r"^demo:([a-z0-9-]{1,40})$")
+KEEP_SCANS = 50
+HEARTBEAT_S = 15
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def settings() -> dict[str, Any]:
+    live = _flag("SAFERUN_LIVE") and bool(os.environ.get("DAYTONA_API_KEY"))
+    return {
+        "live": live,
+        "local_demos": _flag("SAFERUN_LOCAL_DEMOS"),
+        "disabled": _flag("SAFERUN_DISABLED"),
+        "ai": LLMConfig.from_env() is not None,
+        "max_running": int(os.environ.get("SAFERUN_MAX_RUNNING", "2")),
+        "per_ip_per_hour": int(os.environ.get("SAFERUN_PER_IP_PER_HOUR", "6")),
+        "demos": sorted(p.name for p in DEMO_DIR.iterdir() if p.is_dir()) if DEMO_DIR.exists() else [],
+    }
+
+
+@dataclass
+class Scan:
+    id: str
+    target: Target
+    runner: str
+    messages: list[dict] = field(default_factory=list)
+    report: dict | None = None
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    changed: asyncio.Condition = field(default_factory=asyncio.Condition)
+    done: bool = False
+    created: float = field(default_factory=time.time)
+
+    async def emit(self, message: dict) -> None:
+        message = {"seq": len(self.messages), **message}
+        async with self.changed:
+            self.messages.append(message)
+            self.changed.notify_all()
+
+
+class StartRequest(BaseModel):
+    target: str
+
+
+app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None)
+SCANS: dict[str, Scan] = {}
+RECENT: dict[str, list[float]] = {}
+_running = 0
+
+
+def resolve_target(raw: str, cfg: dict) -> tuple[Target, str]:
+    """Turn what the visitor typed into a target and pick the runner. Raises IntakeError."""
+    raw = (raw or "").strip()
+    demo = DEMO_NAME.match(raw)
+    if demo:
+        name = demo.group(1)
+        if name not in cfg["demos"]:
+            raise IntakeError("There's no demo project with that name.")
+        if not (cfg["live"] or cfg["local_demos"]):
+            raise IntakeError("Live checks are switched off on this server.")
+        return Target("local", name, None, str(DEMO_DIR / name)), "live" if cfg["live"] else "local"
+    target = parse(raw)
+    if not cfg["live"]:
+        raise IntakeError("Live checks are switched off on this server, so only the demo projects can run.")
+    return target, "live"
+
+
+def _rate_limited(ip: str, cfg: dict) -> bool:
+    now = time.time()
+    recent = [t for t in RECENT.get(ip, []) if now - t < 3600]
+    RECENT[ip] = recent
+    if len(recent) >= cfg["per_ip_per_hour"]:
+        return True
+    recent.append(now)
+    return False
+
+
+async def run(scan: Scan) -> None:
+    global _running
+    _running += 1
+    analyst = Analyst(LLMConfig.from_env())
+    try:
+        if scan.runner == "live":
+            from .sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError
+
+            daytona = Daytona()
+            try:
+                await scan.emit({"type": "stage", "stage": "sandbox", "state": "running",
+                                 "note": "Creating a fresh sandbox with the internet switched off"})
+                async with daytona.sandbox(label="scan", network="registries") as (box, cleanup):
+                    await scan.emit({"type": "stage", "stage": "sandbox", "state": "done", "note": ""})
+                    scan.report = await _scan(box, scan, analyst, network_ready=True)
+                await scan.emit({"type": "cleanup", "status": cleanup.status, "sandbox_id": cleanup.sandbox_id})
+                if scan.report is not None:
+                    scan.report["cleanup"] = cleanup.status
+            except NetworkPolicyUnavailable:
+                await scan.emit({"type": "error", "message": "The sandbox provider wouldn't lock the network "
+                                 "down, so we didn't run anything. Nothing was executed."})
+            except SandboxError as error:
+                await scan.emit({"type": "error", "message": f"Couldn't create the sandbox ({error.stage})."})
+            finally:
+                await daytona.close()
+        else:
+            from .sandbox.local import LocalBox
+
+            box = LocalBox(tempfile.mkdtemp(prefix="saferun-local-"))
+            try:
+                scan.report = await _scan(box, scan, analyst, network_ready=False)
+            finally:
+                await box.close()
+    except Exception as error:  # noqa: BLE001 - always tell the page something
+        await scan.emit({"type": "error", "message": f"The check stopped unexpectedly ({type(error).__name__})."})
+    finally:
+        _running -= 1
+        scan.done = True
+        await scan.emit({"type": "end"})
+
+
+async def _scan(box: Any, scan: Scan, analyst: Analyst, *, network_ready: bool) -> dict:
+    from .scan import run_scan
+
+    return await run_scan(box, scan.target, analyst, scan.emit, interactive=True, stop=scan.stop,
+                          network_ready=network_ready, allow_transparent=network_ready)
+
+
+def _forget_old() -> None:
+    finished = sorted((s for s in SCANS.values() if s.done), key=lambda s: s.created)
+    for old in finished[:-KEEP_SCANS]:
+        SCANS.pop(old.id, None)
+
+
+@app.get("/api/config")
+async def get_config() -> dict:
+    cfg = settings()
+    return {k: cfg[k] for k in ("live", "local_demos", "disabled", "ai", "demos")} | {"running": _running}
+
+
+@app.post("/api/scans", status_code=201)
+async def start_scan(body: StartRequest, request: Request) -> dict:
+    cfg = settings()
+    if cfg["disabled"]:
+        raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
+    try:
+        target, runner = resolve_target(body.target, cfg)
+    except IntakeError as error:
+        raise HTTPException(400, str(error)) from error
+    if _running >= cfg["max_running"]:
+        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.")
+    ip = request.client.host if request.client else "unknown"
+    if _rate_limited(ip, cfg):
+        raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
+    _forget_old()
+    scan = Scan(uuid.uuid4().hex[:12], target, runner)
+    SCANS[scan.id] = scan
+    asyncio.create_task(run(scan))
+    return {"id": scan.id, "target": {"kind": target.kind, "name": target.name, "url": target.url
+                                       if target.kind != "local" else f"demo:{target.name}"}, "runner": runner}
+
+
+def _get(scan_id: str) -> Scan:
+    scan = SCANS.get(scan_id)
+    if not scan:
+        raise HTTPException(404, "No check with that id.")
+    return scan
+
+
+@app.post("/api/scans/{scan_id}/finish")
+async def finish_scan(scan_id: str) -> dict:
+    _get(scan_id).stop.set()
+    return {"ok": True}
+
+
+@app.get("/api/scans/{scan_id}")
+async def get_scan(scan_id: str) -> JSONResponse:
+    scan = _get(scan_id)
+    return JSONResponse({"id": scan.id, "done": scan.done, "report": scan.report})
+
+
+@app.get("/api/scans/{scan_id}/events")
+async def scan_events(scan_id: str, request: Request) -> StreamingResponse:
+    scan = _get(scan_id)
+    start = int(request.headers.get("last-event-id", "-1")) + 1
+
+    async def stream():
+        sent = start
+        while True:
+            async with scan.changed:
+                if sent >= len(scan.messages) and not scan.done:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(scan.changed.wait(), HEARTBEAT_S)
+                batch = scan.messages[sent:]
+            if not batch:
+                if scan.done:
+                    return
+                yield ": keep-alive\n\n"
+                continue
+            for message in batch:
+                yield f"id: {message['seq']}\ndata: {json.dumps(message, default=str)}\n\n"
+            sent += len(batch)
+            if batch[-1]["type"] == "end":
+                return
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
+if WEB_DIR.exists():
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
