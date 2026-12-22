@@ -7,11 +7,13 @@ const STAGES = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", prom
   lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
 const DEMO_HINTS = { "sunny-weather": "weather app", "tidy-todo": "to-do app", "quick-stats": "CSV tool" };
 let current = null, source = null, count = 0, config = null, fixSource = null;
+let replays = [], replaying = null;
 
 async function loadConfig() {
   const cfg = await fetch("/api/config").then((r) => r.json()).catch(() => null);
   if (!cfg) return;
   config = cfg;
+  if (cfg.replays) loadReplays();
   $("mode").textContent = cfg.disabled ? "paused" : cfg.live ? "live sandboxes" : cfg.local_demos ? "local demo mode" : "live checks off";
   const box = $("demos");
   if (cfg.demos.length && (cfg.live || cfg.local_demos)) {
@@ -63,11 +65,13 @@ function reset() {
   $("fix-stages").replaceChildren(); $("diffs").replaceChildren(); $("proof").hidden = true;
 }
 
-function begin(id) {
+function begin(id, url) {
   current = id;
   reset();
   $("intro").hidden = true; $("stages").hidden = false; $("work").hidden = false;
-  source = new EventSource(`/api/scans/${id}/events`);
+  $("replay-banner").hidden = !replaying;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${replaying.recorded}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
+  source = new EventSource(url || `/api/scans/${id}/events`);
   source.onmessage = (m) => handle(JSON.parse(m.data));
   source.onerror = () => { /* EventSource reconnects and resumes from the last id */ };
 }
@@ -108,6 +112,11 @@ function addEvent(ev) {
 }
 
 function preview({ url }) {
+  if (replaying) {
+    $("frame-empty").textContent = "In the recorded run the live app opened here, and the tester clicked Forecast. The sandbox is gone now, so the app can't be shown.";
+    $("preview-label").textContent = "recorded";
+    return;
+  }
   const frame = $("frame");
   frame.src = url; frame.hidden = false; $("frame-empty").hidden = true;
   $("preview-label").textContent = "live in the sandbox";
@@ -118,7 +127,7 @@ function verdict(r) {
   $("finish").hidden = true;
   const note = $("stage-note"); if (note) note.textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
   $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
-  $("frame-empty").textContent = "The sandbox is being deleted. The app is gone.";
+  $("frame-empty").textContent = replaying ? "End of the recorded run." : "The sandbox is being deleted. The app is gone.";
   $("preview-label").textContent = "stopped";
   const v = $("verdict"); v.className = `verdict ${r.status}`;
   $("badge").textContent = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" }[r.status] || r.status;
@@ -150,7 +159,8 @@ function verdict(r) {
   const bait = $("bait"); bait.replaceChildren();
   for (const b of r.bait || []) bait.append(el("li", null, `${b.label} · ${b.path}`));
   for (const n of r.notes || []) list.append(el("li", "dim", n));
-  $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && config && config.ai);
+  const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
+  $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && ((config && config.ai && !replaying) || fixReplay));
   $("result").hidden = false;
   $("result").scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -165,7 +175,7 @@ function jump(id) {
 
 $("start").addEventListener("submit", start);
 $("finish").onclick = async () => { $("finish").disabled = true; await fetch(`/api/scans/${current}/finish`, { method: "POST" }); $("finish").disabled = false; };
-$("again").onclick = () => { reset(); $("intro").hidden = false; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
+$("again").onclick = () => { replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
 loadConfig();
 
 // ---- Feature B: fix and prove
@@ -173,6 +183,14 @@ const STAGE_NAMES_FIX = { ...STAGES, patch: "AI patch" };
 
 $("fix").onclick = async () => {
   $("fix").disabled = true; $("fix-error").textContent = "";
+  const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
+  if (fixReplay) {
+    $("fix-live").hidden = false;
+    if (fixSource) fixSource.close();
+    fixSource = new EventSource(`/api/replays/${fixReplay.name}/events`);
+    fixSource.onmessage = (m) => fixHandle(JSON.parse(m.data));
+    return;
+  }
   const res = await fetch(`/api/scans/${current}/fix`, { method: "POST" });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) { $("fix-error").textContent = body.detail || "Couldn't start the fix."; $("fix").disabled = false; return; }
@@ -250,7 +268,7 @@ async function startCompare(e) {
   } catch (err) { $("cmp-error").textContent = err.message; } finally { $("cmp-go").disabled = false; }
 }
 
-function beginCompare(id, body) {
+function beginCompare(id, body, url) {
   $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
   $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
   for (const side of ["old", "new"]) {
@@ -259,7 +277,7 @@ function beginCompare(id, body) {
   }
   const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
   if (cmpSource) cmpSource.close();
-  cmpSource = new EventSource(`/api/scans/${id}/events`);
+  cmpSource = new EventSource(url || `/api/scans/${id}/events`);
   cmpSource.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     const side = msg.version ? sideOf(msg.version) : null;
@@ -298,3 +316,29 @@ function showDiff(d) {
 
 $("cmp-form").addEventListener("submit", startCompare);
 $("cmp-again").onclick = () => { if (cmpSource) cmpSource.close(); $("compare").hidden = true; $("intro").hidden = false; };
+
+// ---- Replay mode: recorded real runs, clearly labelled
+async function loadReplays() {
+  const out = await fetch("/api/replays").then((r) => r.json()).catch(() => ({ replays: [] }));
+  replays = out.replays;
+  const list = $("replay-list"); list.replaceChildren();
+  for (const r of replays) {
+    if (r.mode === "fix") continue;  // played from inside its scan's result
+    const what = r.mode === "compare" ? `${r.target} ${r.versions.join(" → ")}` : r.target;
+    const b = el("button", null, `▶ ${what} · ${r.mode === "compare" ? "release watch" : "test drive"} · ${r.runner === "live" ? "Daytona" : "local"} · ${r.recorded}`);
+    b.type = "button";
+    b.onclick = () => playReplay(r);
+    list.append(b);
+  }
+  $("replays").hidden = !list.children.length;
+}
+
+function playReplay(r) {
+  replaying = r;
+  const url = `/api/replays/${r.name}/events?speed=2`;
+  if (r.mode === "compare") {
+    beginCompare(null, { target: r.target, old: r.versions[0], new: r.versions[1] }, url);
+  } else {
+    begin(null, url);
+  }
+}

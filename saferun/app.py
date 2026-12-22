@@ -30,12 +30,17 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from dotenv import load_dotenv
+
 from .analyst import Analyst, LLMConfig
 from .intake import IntakeError, Target, parse
 
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
 DEMO_DIR = ROOT / "demo"
 WEB_DIR = ROOT / "web"
+REPLAY_DIR = ROOT / "replays"
+REPLAY_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 DEMO_NAME = re.compile(r"^demo:([a-z0-9-]{1,40})$")
 KEEP_SCANS = 50
 HEARTBEAT_S = 15
@@ -76,7 +81,7 @@ class Scan:
     versions: list = field(default_factory=list)  # for a compare: [(label, Target), (label, Target)]
 
     async def emit(self, message: dict) -> None:
-        message = {"seq": len(self.messages), **message}
+        message = {"seq": len(self.messages), "t": round(time.time() - self.created, 2), **message}
         async with self.changed:
             self.messages.append(message)
             self.changed.notify_all()
@@ -130,6 +135,9 @@ app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None)
 SCANS: dict[str, Scan] = {}
 RECENT: dict[str, list[float]] = {}
 _running = 0
+
+
+LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
 def resolve_target(raw: str, cfg: dict) -> tuple[Target, str]:
@@ -194,6 +202,19 @@ async def run(scan: Scan) -> None:
         _running -= 1
         scan.done = True
         await scan.emit({"type": "end"})
+        record(scan)
+
+
+def record(scan: Scan) -> None:
+    """Save a finished run for replay mode, when SAFERUN_RECORD_DIR is set."""
+    folder = os.environ.get("SAFERUN_RECORD_DIR")
+    if not folder or not scan.report:
+        return
+    name = f"{scan.mode}-{scan.target.name.replace('/', '-').lower()}-{scan.id}"
+    data = {"name": name, "mode": scan.mode, "target": scan.target.name, "runner": scan.runner,
+            "parent": scan.parent, "recorded": time.strftime("%Y-%m-%d"), "messages": scan.messages}
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    (Path(folder) / f"{name}.json").write_text(json.dumps(data, default=str))
 
 
 async def _run_scan(box, target, analyst, emit, live, *, interactive, stop):
@@ -242,10 +263,54 @@ def _forget_old() -> None:
         SCANS.pop(old.id, None)
 
 
+def _replays() -> dict[str, dict]:
+    out = {}
+    for path in sorted(REPLAY_DIR.glob("*.json")) if REPLAY_DIR.exists() else []:
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(path.read_text())
+            if REPLAY_NAME.match(data.get("name", "")):
+                out[data["name"]] = data
+    return out
+
+
+@app.get("/api/replays")
+async def list_replays() -> dict:
+    """Recorded real runs, for judges and for when live sandboxes are paused."""
+    items = []
+    for name, data in _replays().items():
+        parent = next((n for n, d in _replays().items() if data.get("parent") and
+                       n.endswith(str(data["parent"]))), None)
+        versions = list(dict.fromkeys(m["version"] for m in data["messages"] if m.get("version")))
+        items.append({"name": name, "mode": data["mode"], "target": data["target"], "runner": data["runner"],
+                      "recorded": data.get("recorded"), "parent": parent, "versions": versions})
+    return {"replays": items}
+
+
+@app.get("/api/replays/{name}/events")
+async def replay_events(name: str, speed: float = 1.0) -> StreamingResponse:
+    data = _replays().get(name) if REPLAY_NAME.match(name) else None
+    if not data:
+        raise HTTPException(404, "No recording with that name.")
+    speed = min(max(speed, 0.5), 20.0)
+
+    async def stream():
+        last = 0.0
+        for message in data["messages"]:
+            gap = max(0.0, float(message.get("t", last)) - last)
+            last = float(message.get("t", last))
+            await asyncio.sleep(min(gap, 1.5) / speed)
+            message = {**message, "replay": {"recorded": data.get("recorded"), "runner": data["runner"]}}
+            yield f"id: {message['seq']}\ndata: {json.dumps(message, default=str)}\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/config")
 async def get_config() -> dict:
     cfg = settings()
-    return {k: cfg[k] for k in ("live", "local_demos", "disabled", "ai", "demos")} | {"running": _running}
+    return {k: cfg[k] for k in ("live", "local_demos", "disabled", "ai", "demos")} | {
+        "running": _running, "replays": len(_replays())}
 
 
 @app.post("/api/scans", status_code=201)
@@ -257,7 +322,7 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
         target, runner = resolve_target(body.target, cfg)
     except IntakeError as error:
         raise HTTPException(400, str(error)) from error
-    _admit(request, cfg)
+    _admit(request, cfg, runner)
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], target, runner)
     SCANS[scan.id] = scan
@@ -266,7 +331,10 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
                                        if target.kind != "local" else f"demo:{target.name}"}, "runner": runner}
 
 
-def _admit(request: Request, cfg: dict) -> None:
+def _admit(request: Request, cfg: dict, runner: str) -> None:
+    host = request.client.host if request.client else ""
+    if runner == "local" and host not in LOOPBACK:
+        raise HTTPException(403, "Local demo mode only works on the machine running SafeRun.")
     if cfg["disabled"]:
         raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
     if _running >= cfg["max_running"]:
@@ -285,7 +353,7 @@ async def fix_scan(scan_id: str, request: Request) -> dict:
     cfg = settings()
     if not cfg["ai"]:
         raise HTTPException(503, "Fixing needs the AI, which isn't set up on this server.")
-    _admit(request, cfg)
+    _admit(request, cfg, before.runner)
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], before.target, before.runner, mode="fix", before=before.report,
                 parent=before.id)
@@ -304,7 +372,7 @@ async def compare_versions(body: CompareRequest, request: Request) -> dict:
         target, runner, versions = resolve_versions(body, cfg)
     except IntakeError as error:
         raise HTTPException(400, str(error)) from error
-    _admit(request, cfg)
+    _admit(request, cfg, runner)
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], target, runner, mode="compare", versions=versions)
     SCANS[scan.id] = scan

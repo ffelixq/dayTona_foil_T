@@ -85,3 +85,23 @@ def test_fix_needs_a_problem_and_the_ai(client, monkeypatch):
     monkeypatch.setenv("SAFERUN_MAX_RUNNING", "10")
     r = client.post(f"/api/scans/{scan_id}/fix")
     assert r.status_code == 201 and r.json()["parent"] == scan_id
+
+
+def test_replays_listed_and_streamed(client):
+    listing = client.get("/api/replays").json()["replays"]
+    assert listing, "recorded runs ship with the repo"
+    scan = next(r for r in listing if r["mode"] == "scan")
+    assert any(r["mode"] == "fix" and r["parent"] == scan["name"] for r in listing)
+    with client.stream("GET", f"/api/replays/{scan['name']}/events?speed=20") as r:
+        messages = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+    assert messages[-1]["type"] == "end" and all(m["replay"]["recorded"] for m in messages)
+    assert any(m["type"] == "verdict" for m in messages)
+    assert client.get("/api/replays/../etc/events").status_code == 404
+
+
+def test_local_demos_refused_for_remote_visitors(client):
+    from starlette.testclient import TestClient as Raw
+
+    remote = Raw(appmod.app, client=("203.0.113.9", 5000))
+    r = remote.post("/api/scans", json={"target": "demo:tidy-todo"})
+    assert r.status_code == 403
