@@ -144,15 +144,18 @@ class Daytona:
     """Creates sandboxes and guarantees verified deletion."""
 
     def __init__(self, client: Any = None, v0: Any = None) -> None:
+        self._root = None
         if client is None:
             import daytona.v0 as v0_module
-            from daytona.v0 import AsyncDaytona
+            from daytona import AsyncDaytona
 
-            client, v0 = AsyncDaytona(), v0_module
+            # SDK 2.x builds the v0 client through the root client.
+            self._root = AsyncDaytona()
+            client, v0 = self._root.v0, v0_module
         self._client, self._v0 = client, v0
 
     async def close(self) -> None:
-        close = getattr(self._client, "close", None)
+        close = getattr(self._root or self._client, "close", None)
         if close:
             await close()
 
