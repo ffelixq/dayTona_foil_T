@@ -90,8 +90,8 @@ def test_fix_needs_a_problem_and_the_ai(client, monkeypatch):
 def test_replays_listed_and_streamed(client):
     listing = client.get("/api/replays").json()["replays"]
     assert listing, "recorded runs ship with the repo"
-    scan = next(r for r in listing if r["mode"] == "scan")
-    assert any(r["mode"] == "fix" and r["parent"] == scan["name"] for r in listing)
+    fix = next(r for r in listing if r["mode"] == "fix")
+    scan = next(r for r in listing if r["name"] == fix["parent"])
     with client.stream("GET", f"/api/replays/{scan['name']}/events?speed=20") as r:
         messages = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
     assert messages[-1]["type"] == "end" and all(m["replay"]["recorded"] for m in messages)
