@@ -65,6 +65,7 @@ class Session:
     env: dict[str, str] = field(default_factory=dict)
     events: list[dict] = field(default_factory=list)
     transparent: bool = False
+    network_mode: str = "unknown"
     proxy_offset: int = 0
     proxy_id: int = 1
     notes: list[str] = field(default_factory=list)
@@ -117,6 +118,58 @@ async def prepare(s: Session) -> None:
                       "NODE_EXTRA_CA_CERTS": f"{WORK}/ca/ca.crt", "PIP_CERT": bundle_path})
     else:
         s.notes.append("We couldn't set up HTTPS inspection, so encrypted traffic was only logged by destination.")
+
+
+FIREWALL = r"""
+set -e
+ok=0
+for t in iptables ip6tables; do
+  command -v $t >/dev/null 2>&1 || continue
+  $t -A OUTPUT -o lo -j ACCEPT
+  $t -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+    $t -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+  $t -A OUTPUT -j REJECT
+  ok=1
+done
+[ $ok = 1 ]
+"""
+
+EGRESS_CHECK = ("import socket,sys\n"
+                "bad=[]\n"
+                "for host in ('1.1.1.1','8.8.8.8','registry.npmjs.org','github.com','api.groq.com'):\n"
+                "    try:\n"
+                "        socket.create_connection((host,443),3).close(); bad.append(host)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "print('OPEN '+','.join(bad) if bad else 'BLOCKED')\n")
+
+
+async def egress_blocked(s: Session) -> bool:
+    """True only if no outside address answers on port 443 from inside the sandbox."""
+    await s.box.upload({f"{WORK}/egress_check.py": EGRESS_CHECK.encode()})
+    out = (await s.sh(f"python3 {WORK}/egress_check.py", timeout=40)).output.strip()
+    return out.endswith("BLOCKED")
+
+
+async def lock_network(s: Session) -> str:
+    """Cut the sandbox off from the internet and prove it. Returns how:
+    "provider" (Daytona network policy), "firewall" (rules inside the sandbox) or "open" (failed)."""
+    from .sandbox.daytona import NetworkPolicyUnavailable
+
+    try:
+        await s.box.set_network("blocked")
+        if await egress_blocked(s):
+            return "provider"
+    except NetworkPolicyUnavailable:
+        pass  # Daytona Tier 1 and 2: no per-sandbox policy, so lock it from inside
+    root = (await s.sh("id -u")).output.strip() == "0"
+    sudo = "" if root else "sudo -n "
+    await s.box.upload({f"{WORK}/firewall.sh": FIREWALL.encode()})
+    await s.sh(f"{sudo}sh {WORK}/firewall.sh", timeout=30)
+    alive = (await s.sh("echo alive", timeout=20)).output.strip() == "alive"
+    if alive and await egress_blocked(s):
+        return "firewall"
+    return "open"
 
 
 async def start_trap(s: Session) -> None:
@@ -365,8 +418,16 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     await s.stage("promise", "done")
 
     await s.stage("lockdown", "running", "Cutting off the internet and planting fake secrets")
-    if network_ready:
-        await box.set_network("blocked")
+    s.network_mode = await lock_network(s) if network_ready else "local"
+    if s.network_mode == "open":
+        if target.kind != "local":
+            await s.stage("lockdown", "failed", "We couldn't cut off the internet, so we stopped before "
+                          "running anything. Nothing was executed.")
+            s.notes.append("The sandbox's internet couldn't be locked, so the code was downloaded but never run.")
+            return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise,
+                                promise_ai=promise_ai)
+        s.notes.append("The internet couldn't be fully locked for this demo. It is SafeRun's own demo project "
+                       "and only talks to made-up .example addresses, so it ran with the traffic trap only.")
     await plant_bait(s)
     await start_trap(s)
     await s.stage("lockdown", "done")
@@ -448,7 +509,7 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
         "target": {"kind": s.target.kind, "name": s.target.name, "version": s.target.version, "url": s.target.url},
         "promise": promise, "explanation": explanation, "events": s.events, "notes": s.notes,
         "ai": {"promise": promise_ai, "setup": plan_ai, "explanation": explained_ai, "calls": s.analyst.calls},
-        "plan": plan, "sandbox_id": getattr(s.box, "id", None), "seconds": round(time.monotonic() - started, 1),
+        "plan": plan, "sandbox_id": getattr(s.box, "id", None), "network": s.network_mode, "seconds": round(time.monotonic() - started, 1),
         "bait": [{"key": i.key, "label": i.label, "path": s.kit.resolve(i.path).replace(s.home, "~", 1)}
                  for i in s.kit.items] if s.kit else [],
     })

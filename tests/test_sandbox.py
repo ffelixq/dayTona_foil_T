@@ -21,13 +21,15 @@ class FakeV0:
 
 
 class FakeClient:
-    def __init__(self, *, create_error=None, delete_error=None, after_delete="gone"):
+    def __init__(self, *, create_error=None, delete_error=None, after_delete="gone", policy_only=False):
+        self.policy_only = policy_only
         self.create_error, self.delete_error, self.after_delete = create_error, delete_error, after_delete
         self.created, self.deleted = [], []
 
     async def create(self, params, timeout):
         self.created.append(params)
-        if self.create_error:
+        if self.create_error and (not self.policy_only or hasattr(params, "network_block_all")
+                                  or hasattr(params, "domain_allow_list")):
             raise self.create_error
         return SimpleNamespace(id="sb-1", state="started")
 
@@ -52,7 +54,16 @@ async def use(client, **kwargs):
     async with daytona.sandbox(label="t", **kwargs) as (box, cleanup):
         holder["cleanup"] = cleanup
         holder["id"] = box.id
+        holder["network"] = box.network
     return holder
+
+
+def test_tier_without_policies_falls_back_to_provider_network_when_allowed():
+    client = FakeClient(create_error=ApiError(403, "network settings not allowed for this tier"), policy_only=True)
+    result = run(use(client, allow_provider_default=True))
+    assert result["network"] == "provider"
+    assert len(client.created) == 2 and not hasattr(client.created[1], "network_block_all")
+    assert result["cleanup"].status == "deleted"
 
 
 def test_blocked_network_is_requested_and_deletion_verified():

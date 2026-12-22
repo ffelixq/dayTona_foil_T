@@ -17,14 +17,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from saferun.sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError  # noqa: E402
+from saferun.scan import EGRESS_CHECK, FIREWALL  # noqa: E402
 
 CHECKS = {
     "user": "id -u && id -un",
     "os": "cat /etc/os-release | head -2",
-    "tools": "for t in python3 node npm git strace inotifywait curl; do printf '%s=' $t; command -v $t || echo missing; done",
+    "tools": "for t in python3 node npm git strace inotifywait curl iptables ip6tables nft; do printf '%s=' $t; command -v $t || echo missing; done",
     "strace_works": "strace -f -e trace=openat -o /tmp/st.txt true && echo ok && head -c 200 /tmp/st.txt",
     "sudo": "sudo -n true && echo yes || echo no",
-    "egress_blocked_example": "curl -sS -m 6 -o /dev/null -w '%{http_code}' https://example.com || echo BLOCKED",
+    "egress_example": "curl -sS -m 6 -o /dev/null -w '%{http_code}' https://example.com || echo BLOCKED",
+    "egress_npm": "curl -sS -m 6 -o /dev/null -w '%{http_code}' https://registry.npmjs.org/ || echo BLOCKED",
+    "egress_github": "curl -sS -m 6 -o /dev/null -w '%{http_code}' https://github.com/ || echo BLOCKED",
 }
 
 
@@ -32,8 +35,8 @@ async def main() -> int:
     report: dict = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     daytona = Daytona()
     try:
-        async with daytona.sandbox(label="probe", network="blocked") as (box, cleanup):
-            report["create_blocked_network"] = "ok"
+        async with daytona.sandbox(label="probe", network="blocked", allow_provider_default=True) as (box, cleanup):
+            report["create_network"] = box.network  # "blocked" = policy honoured, "provider" = Tier 1/2 default
             for name, command in CHECKS.items():
                 result = await box.exec(command, timeout=30)
                 report[name] = {"exit": result.exit_code, "out": result.output.strip()[-600:]}
@@ -46,6 +49,14 @@ async def main() -> int:
                 await box.set_network("blocked")
             except NetworkPolicyUnavailable as error:
                 report["live_network_update"] = f"refused ({error.detail})"
+            # The in-sandbox lock-down SafeRun uses on Tier 1 and 2.
+            await box.upload({"/tmp/fw.sh": FIREWALL.encode(), "/tmp/check.py": EGRESS_CHECK.encode()})
+            sudo = "" if report["user"]["out"].startswith("0") else "sudo -n "
+            fw = await box.exec(f"{sudo}sh /tmp/fw.sh; echo exit=$?", timeout=30)
+            alive = await box.exec("echo alive", timeout=20)
+            check = await box.exec("python3 /tmp/check.py", timeout=40)
+            report["firewall"] = {"out": fw.output.strip()[-300:], "control_kept": alive.output.strip() == "alive",
+                                  "egress_after": check.output.strip()}
             await box.exec("nohup python3 -m http.server 8080 >/tmp/http.log 2>&1 &", timeout=10)
             await asyncio.sleep(2)
             try:

@@ -157,11 +157,13 @@ class Daytona:
             await close()
 
     @contextlib.asynccontextmanager
-    async def sandbox(self, *, label: str, network: str = "blocked",
-                      env: dict[str, str] | None = None) -> AsyncIterator[tuple[Sandbox, Cleanup]]:
+    async def sandbox(self, *, label: str, network: str = "blocked", env: dict[str, str] | None = None,
+                      allow_provider_default: bool = False) -> AsyncIterator[tuple[Sandbox, Cleanup]]:
         """Create a sandbox, yield it, then delete it and verify the deletion.
 
-        The cleanup record is filled in after the ``async with`` block exits.
+        The cleanup record is filled in after the ``async with`` block exits. With
+        ``allow_provider_default`` a refused network policy falls back to the provider's
+        default network (``box.network == "provider"``) instead of raising.
         """
         cleanup = Cleanup()
         name = f"saferun-{label}-{uuid.uuid4().hex[:10]}"
@@ -171,17 +173,30 @@ class Daytona:
             params = self._v0.CreateSandboxFromSnapshotParams(
                 name=name, labels={"app": "saferun", "kind": label}, ephemeral=True,
                 ttl_minutes=TTL_MINUTES, env_vars=dict(env or {}), **network_params(network))
+            provider_network = network
             try:
                 raw = await self._client.create(params, timeout=CREATE_TIMEOUT_S)
             except Exception as error:  # noqa: BLE001
-                if _policy_refused(error):
+                if not _policy_refused(error):
+                    cleanup.status = "pending"  # outcome unknown, look it up by name below
+                    raise SandboxError("create", type(error).__name__) from error
+                if not allow_provider_default:
                     raise NetworkPolicyUnavailable("create", type(error).__name__) from error
-                cleanup.status = "pending"  # outcome unknown, look it up by name below
-                raise SandboxError("create", type(error).__name__) from error
+                # Daytona Tier 1 and 2 can't set a per-sandbox policy. Their sandboxes start
+                # with the provider's restricted network; the caller must lock it down inside.
+                params = self._v0.CreateSandboxFromSnapshotParams(
+                    name=name, labels={"app": "saferun", "kind": label}, ephemeral=True,
+                    ttl_minutes=TTL_MINUTES, env_vars=dict(env or {}))
+                provider_network = "provider"
+                try:
+                    raw = await self._client.create(params, timeout=CREATE_TIMEOUT_S)
+                except Exception as retry_error:  # noqa: BLE001
+                    cleanup.status = "pending"
+                    raise SandboxError("create", type(retry_error).__name__) from retry_error
             cleanup.sandbox_id = raw.id
             cleanup.timings_ms["create"] = int((time.monotonic() - clock) * 1000)
             box = Sandbox(raw, self._v0)
-            box.network = network
+            box.network = provider_network
             yield box, cleanup
         finally:
             clock = time.monotonic()

@@ -126,7 +126,8 @@ async def run(scan: Scan) -> None:
             try:
                 await scan.emit({"type": "stage", "stage": "sandbox", "state": "running",
                                  "note": "Creating a fresh sandbox with the internet switched off"})
-                async with daytona.sandbox(label="scan", network="registries") as (box, cleanup):
+                async with daytona.sandbox(label="scan", network="registries",
+                                           allow_provider_default=True) as (box, cleanup):
                     await scan.emit({"type": "stage", "stage": "sandbox", "state": "done", "note": ""})
                     scan.report = await _scan(box, scan, analyst, network_ready=True)
                 await scan.emit({"type": "cleanup", "status": cleanup.status, "sandbox_id": cleanup.sandbox_id})
