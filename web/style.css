@@ -217,3 +217,17 @@ footer { padding: 28px var(--gutter) 40px; font-size: 0.9rem; color: var(--soft)
   .promise td::before { content: attr(data-label); font-size: 0.875rem; font-weight: 500; color: var(--soft); }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+
+/* What next: the step after every result */
+.slab-text .next-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 10px; }
+.slab .next-actions button { background: transparent; color: inherit; border-color: currentColor; padding: 9px 16px; }
+.slab .next-actions button:hover { background: rgba(0, 0, 0, 0.12); }
+.next-block { margin-top: 18px; padding: 16px 18px; border: 2px solid var(--ink); border-radius: 8px; }
+.next-block h4 { margin: 0 0 6px; font-size: 1.05rem; }
+.next-block p { margin: 0 0 12px; max-width: 70ch; }
+.next-block .row-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.next-block .row-actions a.button { display: inline-block; font: 650 1rem var(--body); padding: 13px 20px; border-radius: 6px;
+  background: var(--blue); color: #fff; text-decoration: none; border: 1.5px solid var(--blue); }
+.next-block.bad { border-color: var(--red); }
+.next-block .done-note { font-size: 0.875rem; margin-top: 8px; }
+@media (max-width: 900px) { .slab-text .next-actions { grid-column: 1; } }

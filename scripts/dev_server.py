@@ -17,6 +17,9 @@ from saferun import analyst as analystmod  # noqa: E402
 if not os.environ.get("LLM_API_KEY"):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     os.environ["LLM_API_KEY"] = "offline-stub"  # makes the fix button available; calls fail and fall back
+    # Nowhere: some networks add a real key to anything sent to the AI service, which would spend
+    # its free allowance on local testing.
+    os.environ.setdefault("LLM_BASE_URL", "http://127.0.0.1:9/v1")
     from local_fix import StubAnalyst  # noqa: E402
     appmod.Analyst = StubAnalyst
 

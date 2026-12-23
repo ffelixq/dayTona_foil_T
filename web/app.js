@@ -318,6 +318,7 @@ function verdict(r) {
   $("headline").textContent = x.headline || "";
   $("summary").textContent = x.summary || "";
   $("next").textContent = x.next_step || "";
+  nextSteps(r);
   $("ai-note").textContent = r.ai && r.ai.explanation ? "Explained by AI from the evidence. The verdict itself comes from fixed rules."
     : "Verdict from fixed rules. AI explanation unavailable, so a standard wording is shown.";
   const tbody = $("promise").querySelector("tbody"); tbody.replaceChildren();
@@ -413,7 +414,7 @@ $("fix").onclick = async () => {
   let body;
   try { body = await ask(`/api/scans/${current}/fix`, {}); }
   catch (err) { $("fix-error").textContent = err.message; $("fix").disabled = false; return; }
-  fixProved = false;
+  fixProved = false; fixId = body.id;
   $("fix-live").hidden = false;
   if (fixSource) fixSource.close();
   fixSource = new EventSource(`/api/scans/${body.id}/events`);
@@ -475,10 +476,11 @@ function proof(r) {
     `The app still works: ${fix.app_works.ok} of ${fix.app_works.total} pages loaded`));
   $("proof-note").textContent = "Re-run in a new sandbox with new fake secrets. " +
     (fix.ai ? "Patch written by AI; the before and after verdicts come from fixed rules." : "Patch from the offline test helper, not the AI.");
+  proofNext(r);
 }
 
 // ---- Feature C: release watch
-let cmpSource = null, fixProved = false, cmpFailed = "";
+let cmpSource = null, fixProved = false, cmpFailed = "", fixId = null;
 async function startCompare(e) {
   if (e) e.preventDefault();
   replaying = null;
@@ -544,6 +546,7 @@ function showDiff(d) {
   const rem = $("cmp-removed"); rem.replaceChildren();
   for (const x of d.removed) rem.append(el("li", "ok", `Gone in ${d.new}: ${x.text}`));
   $("cmp-same").textContent = `${d.same} ${d.same === 1 ? "behaviour is" : "behaviours are"} the same in both. Each version ran in its own fresh sandbox with the same fake secrets and the same clicks.`;
+  compareNext(d);
   show($("cmp-result"));
 }
 
@@ -588,3 +591,106 @@ $("sweep").addEventListener("pointermove", (e) => {
   $("sweep").value = Math.min(100, Math.max(0, ((e.clientX - box.left) / box.width) * 100));
   sweepTo($("sweep").value);
 });
+
+// ---- What next: every result ends with a plain next step and the buttons to take it.
+function action(label, onclick, cls) {
+  const b = el("button", cls || "ghost", label); b.type = "button"; b.onclick = onclick; return b;
+}
+function checkAnother() { $("again").click(); }
+
+const NEXT = {
+  malicious: "Don't install or run this. If you already did, change the passwords and keys on that computer. You can let SafeRun try to fix it and prove the fix, or check something else.",
+  suspicious: "Read the findings before you use it. If you can't tell why it does these things, don't install it. You can let SafeRun try to fix it and prove the fix.",
+  safe: "Nothing bad showed up in this run, so it's reasonable to try it. Still get it from the official source, and check again when you update it.",
+  incomplete: "SafeRun couldn't finish this check, so it is not an all-clear. The notes under Findings say why. Run it again, or check another link.",
+};
+function nextSteps(r) {
+  const box = $("next-actions"); box.replaceChildren();
+  if (!$("next").textContent || r.status === "incomplete") $("next").textContent = NEXT[r.status] || "";
+  if (replaying) { box.append(action("Check something else", checkAnother)); return; }
+  if (["malicious", "suspicious"].includes(r.status) && config && config.ai)
+    box.append(action("Fix it and prove it", () => { $("fixbox").scrollIntoView({ behavior: "smooth" }); $("fix").focus(); }));
+  if (r.status === "incomplete" && currentTarget)
+    box.append(action("Run it again", () => { $("target").value = currentTarget; start(); }));
+  box.append(action("Check something else", checkAnother));
+}
+
+function proofNext(r) {
+  const fix = r.fix || {};
+  const box = $("proof-next"); box.replaceChildren(); box.className = "next-block";
+  const removed = fix.fixed || [];
+  if (fix.applied && fix.proved) {
+    box.append(el("h4", null, "What next: use the fixed version"));
+    box.append(el("p", null, (removed.length ? `The fix removed ${removed.length === 1 ? "the problem" : `all ${removed.length} problems`} listed above. ` : "") +
+      "The fixed version passed the same test again with new fake secrets. That means nothing bad showed up in the re-run, " +
+      "not that the code is guaranteed safe, so look over the changes before you use it."));
+    const row = el("div", "row-actions");
+    if (fix.download && fixId && !replaying) {
+      const a = el("a", "button", "Download fixed version"); a.href = `/api/scans/${fixId}/fixed.zip`;
+      a.onclick = async (e) => {
+        // Kept for an hour and cleared by a restart: explain instead of downloading an error page.
+        e.preventDefault();
+        const res = await fetch(a.href).catch(() => null);
+        if (res && res.ok) {
+          const link = el("a"); link.href = URL.createObjectURL(await res.blob());
+          link.download = `${((r.target && r.target.name) || "project").split("/").pop()}-fixed.zip`;
+          document.body.append(link); link.click(); link.remove();
+          note.textContent = "Downloaded. Unzip it and look over the changes before you use it.";
+          return;
+        }
+        const why = res && res.status === 404
+          ? "The fixed version is no longer kept. SafeRun keeps it for an hour, and a restart clears it. Press Fix and re-run to make it again."
+          : "Couldn't reach SafeRun to download it. Check your internet connection and try again.";
+        note.textContent = why;
+      };
+      row.append(a);
+      row.append(action("Try the fixed app", async () => {
+        try {
+          const body = await ask(`/api/scans/${fixId}/try`, {});
+          begin(body.id, null, null);
+          $("run-title").textContent = `Trying the fixed version of ${(r.target && r.target.name) || "the project"}`;
+          window.scrollTo(0, 0);
+        } catch (err) { note.textContent = err.message; }
+      }));
+    } else if (replaying) {
+      box.append(el("p", "small", "In a live check you could download the fixed version or try it here. This is a recording, so the files are gone."));
+    }
+    if ((fix.edits || []).length) row.append(action("Copy the changes", () => copyChanges(fix.edits, note)));
+    row.append(action("Check something else", checkAnother));
+    box.append(row);
+  } else {
+    box.className = "next-block bad";
+    box.append(el("h4", null, fix.applied ? "What next: don't use this code yet" : "What next: no fix to use"));
+    box.append(el("p", null, fix.applied
+      ? "The fix didn't pass the re-run (something risky still happened, or the app stopped working), so neither the original nor the patched code is safe to use. You can ask for another fix, or find a different tool."
+      : "No fix could be made, so the original code is still unsafe. Don't install it. You can try again later, or find a different tool."));
+    const row = el("div", "row-actions");
+    if (!replaying) row.append(action("Try the fix again", () => { $("fix").disabled = false; $("fix").click(); }));
+    if ((fix.edits || []).length) row.append(action("Copy the attempted changes", () => copyChanges(fix.edits, note)));
+    row.append(action("Check something else", checkAnother));
+    box.append(row);
+  }
+  const note = el("p", "done-note"); note.setAttribute("role", "status"); box.append(note);
+}
+
+async function copyChanges(edits, note) {
+  const text = edits.map((e) => e.diff || "").join("\n");
+  try { await navigator.clipboard.writeText(text); note.textContent = "Copied the changes as a patch."; }
+  catch {
+    note.textContent = "Your browser blocked copying. Select the changes shown above and copy them by hand.";
+  }
+}
+
+function compareNext(d) {
+  const box = $("cmp-next"); box.replaceChildren(); box.className = "next-block" + (d.verdict === "riskier" ? " bad" : "");
+  const text = {
+    riskier: `Stay on ${d.old}. Don't update to ${d.new} until its new behaviour is explained by the maker, for example in its release notes.`,
+    safer: `Updating to ${d.new} removes risky behaviour that ${d.old} had, so updating is the better choice.`,
+    same: `Nothing new and risky showed up in ${d.new}, so updating looks fine from this run. Check again when the next version comes out.`,
+    incomplete: "One version couldn't be checked fully, so this isn't an all-clear. Run the comparison again, or check each version on its own.",
+  }[d.verdict] || "";
+  box.append(el("h4", null, "What next"), el("p", null, text));
+  const row = el("div", "row-actions");
+  row.append(action("Check something else", () => $("cmp-again").click()));
+  box.append(row);
+}
