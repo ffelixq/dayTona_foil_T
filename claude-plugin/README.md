@@ -18,7 +18,7 @@ Install it from inside Claude Code:
 /plugin install saferun --marketplace ffelixq/daytona_foil_t
 ```
 
-It looks for SafeRun at `http://localhost:8000`. Change the address in the plugin's settings if yours runs elsewhere. SafeRun allows 6 checks an hour by default; for your own use, set `SAFERUN_PER_IP_PER_HOUR=60` in its `.env`.
+It looks for SafeRun at `http://localhost:8000`. Change the address in the plugin's settings if yours runs elsewhere. SafeRun limits checks per hour by default; for your own use, set `SAFERUN_PER_IP_PER_HOUR=60` in its `.env`.
 
 **Try it.** Ask Claude to run `curl -O http://localhost:8000/downloads/demo/sunny-weather.zip`. That is SafeRun's own trojan sample, and the command gets blocked with the evidence.
 

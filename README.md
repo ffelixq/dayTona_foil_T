@@ -74,7 +74,8 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 | `DAYTONA_API_KEY` | Daytona key with `write:sandboxes` and `delete:sandboxes` |
 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Any OpenAI-compatible endpoint; defaults to GroqCloud `openai/gpt-oss-120b`, falling back to `openai/gpt-oss-20b` |
 | `SAFERUN_LIVE` | `true` to create real sandboxes |
-| `SAFERUN_MAX_RUNNING`, `SAFERUN_PER_IP_PER_HOUR` | Limits |
+| `SAFERUN_MAX_RUNNING`, `SAFERUN_PER_IP_PER_HOUR`, `SAFERUN_PER_DAY` | Limits: checks at once, per visitor per hour, and for the whole site per day |
+| `SAFERUN_PROXY_HOPS` | Behind a host's proxy, set to `1` so limits use the visitor's real address |
 | `SAFERUN_DISABLED` | Kill switch |
 | `SAFERUN_RECORD_DIR` | Save finished runs for replay |
 
@@ -86,7 +87,32 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 /plugin install saferun --marketplace ffelixq/daytona_foil_t
 ```
 
-Tests: `pytest -q` (126 tests, including a real `strace` run when available).
+Tests: `pytest -q` (130 tests, including a real `strace` run when available).
+
+## Host it on Railway
+
+`railway.json` builds the Dockerfile and checks `/api/config` before switching traffic over.
+
+1. Sign in at railway.com with GitHub, choose **New Project → Deploy from GitHub repo**, and pick this repository.
+2. In the service's **Settings → Source**, choose the branch to deploy.
+3. In **Variables**, add `DAYTONA_API_KEY` and `LLM_API_KEY`. Everything else has a safe default in the Dockerfile.
+4. In **Settings → Networking**, press **Generate Domain** to get the public `….up.railway.app` address.
+
+Measured costs: SafeRun idles at about 50 MB of memory and 0.2% of one CPU, and a live check peaks near 140 MB. That is roughly USD 0.50 to 1.50 a month of Railway usage when running all day, inside the free plan's USD 5. Railway replaces the visitor address headers at its edge, and SafeRun reads them automatically there, so the per-visitor limits can't be dodged by faking an address.
+
+## Host it free on Render
+
+`render.yaml` sets up a free Render web service from the Dockerfile. No card is needed.
+
+1. Sign up at render.com with GitHub, then choose **New → Blueprint** and pick this repository and branch.
+2. Render reads `render.yaml` and asks for `DAYTONA_API_KEY` and `LLM_API_KEY`. Paste them there, and nowhere else.
+3. Press **Apply**. The first build takes a few minutes, and the site appears at `https://saferun-….onrender.com`.
+
+What to expect on the free plan:
+- The service sleeps after 15 minutes without visitors, and the first visit after that takes about a minute.
+- Running checks live in memory, so a restart mid-check loses that check. Its Daytona sandbox still deletes itself, because every sandbox has a 30-minute time limit.
+- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 40 checks a day (the Dockerfile defaults, used on any host). `SAFERUN_DISABLED=true` pauses checks without redeploying.
+- Memory: SafeRun idles near 50 MB and peaked near 140 MB during a live check, well under the 512 MB limit.
 
 ## Demo projects
 

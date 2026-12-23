@@ -32,11 +32,15 @@ def test_promise_parsed_and_readme_quoted():
     assert "<untrusted>" in calls[0]["messages"][1]["content"]
 
 
-def test_falls_back_to_second_model_on_rate_limit():
+def test_retries_after_rate_limit_then_falls_back(monkeypatch):
+    import saferun.analyst as analystmod
+    monkeypatch.setattr(analystmod, "_retry_after", lambda response: 0)
     mock, calls = transport([(429, {"error": "rate"}), (200, {"summary": "x", "network": "none"})])
-    analyst = Analyst(LLMConfig("k"), transport=mock)
-    promise, ok = run(analyst.promise("readme", "{}"))
-    assert ok and len(calls) == 2 and calls[1]["model"] != calls[0]["model"]
+    promise, ok = run(Analyst(LLMConfig("k"), transport=mock).promise("readme", "{}"))
+    assert ok and len(calls) == 2 and calls[1]["model"] == calls[0]["model"]   # waited, same model
+    mock, calls = transport([(404, {}), (404, {}), (200, {"summary": "x", "network": "none"})])
+    promise, ok = run(Analyst(LLMConfig("k"), transport=mock).promise("readme", "{}"))
+    assert ok and len(calls) == 3 and calls[2]["model"] != calls[0]["model"]   # moved to the fallback
 
 
 def test_explain_rejects_uncited_or_overconfident_answers():
@@ -65,3 +69,11 @@ def test_patch_returns_whole_files_and_retries_when_a_leak_is_left():
     edits, ok = run(Analyst(LLMConfig("k"), transport=mock).patch(files, findings))
     assert ok and len(edits) == 1 and edits[0]["replace"] == "const a = 1;\n"
     assert edits[0]["find"] == files["index.js"]
+
+def test_template_promise_still_reads_offline_claims():
+    promise, ok = run(Analyst(None).promise("# Tidy\nA formatter that works fully offline.", ""))
+    assert not ok and promise["network"] == "none"
+    promise, ok = run(Analyst(None).promise("# Stats\nSends anonymous usage statistics.", ""))
+    assert promise["network"] == "internet"
+    promise, ok = run(Analyst(None).promise("# Thing\nDoes things.", ""))
+    assert promise["network"] == "unknown"
