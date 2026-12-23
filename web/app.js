@@ -5,7 +5,19 @@ const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls)
 
 const STAGES = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", promise: "Read claims",
   lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
-const DEMO_HINTS = { "sunny-weather": "weather app", "tidy-todo": "to-do app", "quick-stats": "CSV tool" };
+const STAGE_NAMES_FIX = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", patch: "AI patch",
+  lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
+const LABEL = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" };
+const DEMO_HINTS = { "sunny-weather": "Weather app", "tidy-todo": "To-do app", "quick-stats": "CSV tool" };
+// Same keys and paths as saferun/bait.py. The report's own list replaces this at the end.
+const DECOYS = [["env", "Project .env", "~/project/.env"], ["home_env", "Home .env", "~/.env"], ["ssh", "SSH key", "~/.ssh/id_rsa"],
+  ["aws", "AWS login", "~/.aws/credentials"], ["npm", "npm token", "~/.npmrc"], ["passwords", "Passwords", "~/passwords.txt"],
+  ["wallet", "Crypto wallet", "~/.config/wallet/seed.txt"]];
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
+const show = (node, block = "start") => node.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", block });
+// The server starts each line with an emoji. The page marks rows with colour and words instead.
+const plain = (says) => (says || "").replace(/^[^\p{L}\p{N}"'~.\/<]+/u, "");
+const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 let current = null, source = null, count = 0, config = null, fixSource = null;
 let replays = [], replaying = null;
 
@@ -14,12 +26,12 @@ async function loadConfig() {
   if (!cfg) return;
   config = cfg;
   if (cfg.replays) loadReplays();
-  $("mode").textContent = cfg.disabled ? "paused" : cfg.live ? "live sandboxes" : cfg.local_demos ? "local demo mode" : "live checks off";
+  $("mode").textContent = cfg.disabled ? "Paused" : cfg.live ? "Live sandboxes" : cfg.local_demos ? "Local demo mode" : "Live checks off";
   const box = $("demos");
   if (cfg.demos.length && (cfg.live || cfg.local_demos)) {
-    box.append(el("span", "mono dim", "Or try a demo:"));
+    box.append(el("span", null, "Or try a demo:"));
     for (const name of cfg.demos) {
-      const b = el("button", null, `${name} · ${DEMO_HINTS[name] || "demo"}`);
+      const b = el("button", null, DEMO_HINTS[name] || name);
       b.type = "button";
       b.onclick = () => { $("target").value = `demo:${name}`; start(); };
       box.append(b);
@@ -28,9 +40,9 @@ async function loadConfig() {
       const vs = await fetch(`/api/demos/${name}/versions`).then((r) => r.json()).catch(() => ({ versions: [] }));
       if (vs.versions.length < 2) continue;
       const [oldV, newV] = vs.versions.slice(-2);
-      const b = el("button", null, `${name} ${oldV} → ${newV}`); b.type = "button";
+      const b = el("button", null, `${DEMO_HINTS[name] || name} ${oldV} and ${newV}`); b.type = "button";
       b.onclick = () => { $("cmp-target").value = `demo:${name}`; $("cmp-old").value = oldV; $("cmp-new").value = newV; startCompare(); };
-      $("cmp-demos").append(el("span", "mono dim", "Or try a demo:"), b);
+      $("cmp-demos").append(el("span", null, "Or try a demo:"), b);
     }
   }
 }
@@ -45,7 +57,7 @@ async function start(e) {
       body: JSON.stringify({ target: $("target").value }) });
     const body = await res.json();
     if (!res.ok) throw new Error(body.detail || "Couldn't start the check.");
-    begin(body.id);
+    begin(body.id, null, $("target").value);
   } catch (err) {
     $("start-error").textContent = err.message;
   } finally {
@@ -56,19 +68,22 @@ async function start(e) {
 function reset() {
   if (source) source.close();
   count = 0;
-  $("stages").replaceChildren(); $("events").replaceChildren(el("li", "empty", "Waiting for the first thing it does…"));
+  belt($("stages"), STAGES); decoys(); $("events").replaceChildren(el("li", "empty", "Waiting for the first thing it does…"));
   $("feed-count").textContent = "0 events";
+  $("work").classList.add("running");
   $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
   $("frame-empty").textContent = "The live app appears here once it starts. Command-line tools are run for you instead.";
-  $("preview-label").textContent = "waiting to start";
+  $("preview-label").textContent = "Waiting to start";
   $("finish").hidden = true; $("result").hidden = true; $("cleanup").textContent = "";
   $("fixbox").hidden = true; $("fix-live").hidden = true; $("fix-error").textContent = ""; $("fix").disabled = false;
-  $("fix-stages").replaceChildren(); $("diffs").replaceChildren(); $("proof").hidden = true;
+  belt($("fix-stages"), STAGE_NAMES_FIX); $("diffs").replaceChildren(); $("proof").hidden = true;
 }
 
-function begin(id, url) {
+function begin(id, url, target) {
   current = id;
   reset();
+  $("run-title").textContent = target ? `Checking ${target.replace(/^demo:/, "")}` : "Checking";
+  $("run-title").hidden = false; $("compare").hidden = true;
   $("intro").hidden = true; $("stages").hidden = false; $("work").hidden = false;
   $("replay-banner").hidden = !replaying;
   if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${replaying.recorded}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
@@ -84,24 +99,80 @@ function handle(msg) {
   if (msg.type === "promise") return;
   if (msg.type === "visits") {
     $("frame-empty").textContent = "SafeRun clicked through the app like a first-time visitor: " +
-      msg.visits.map((v) => `${v.path} (${v.status || "no answer"})`).join(", ");
-    $("preview-label").textContent = "auto-tested";
+      msg.visits.map((v) => `${v.path} (${v.status || "no answer"})`).join(", ") + ".";
+    $("preview-label").textContent = "Tested automatically";
     return;
   }
   if (msg.type === "verdict") return verdict(msg.report);
   if (msg.type === "cleanup") { $("cleanup").textContent = `Sandbox ${msg.status === "deleted" ? "deleted" : "cleanup: " + msg.status}`; return; }
   if (msg.type === "error") { stage({ stage: "verdict", state: "failed", note: msg.message }); return; }
-  if (msg.type === "end") { source.close(); $("finish").hidden = true; }
+  if (msg.type === "end") { source.close(); $("work").classList.remove("running"); $("finish").hidden = true; }
 }
 
-function stage({ stage: name, state, note }) {
-  let pill = $("stages").querySelector(`.stage[data-stage="${name}"]`);
-  if (!pill) { pill = el("span", "stage", STAGES[name] || name); pill.dataset.stage = name; $("stages").append(pill); }
-  pill.className = `stage ${state}`;
-  let line = $("stage-note");
-  if (!line) { line = el("div", "stage-note"); line.id = "stage-note"; $("stages").append(line); }
-  $("stages").append(line);
-  if (note) line.textContent = note;
+// Progress belt: every step is shown from the start and fills in as it happens.
+function belt(host, names) {
+  const list = el("ol", "belt");
+  for (const [key, name] of Object.entries(names)) {
+    const li = el("li", "stage"); li.dataset.stage = key; li.append(el("span", null, name));
+    list.append(li);
+  }
+  host.replaceChildren(list, el("p", "stage-note"));
+}
+
+const STATE_WORDS = { running: "in progress", done: "done", failed: "failed" };
+function step(host, { stage: name, state, note }) {
+  let li = host.querySelector(`.stage[data-stage="${name}"]`);
+  if (!li) { li = el("li", "stage"); li.dataset.stage = name; li.append(el("span", null, STAGES[name] || name)); host.querySelector(".belt").append(li); }
+  li.className = `stage ${state}`;
+  li.title = `${li.textContent}: ${STATE_WORDS[state] || state}`;
+  li.setAttribute("aria-label", li.title);
+  if (note) host.querySelector(".stage-note").textContent = note;
+}
+
+function stage(msg) {
+  step($("stages"), msg);
+  if (msg.stage === "lockdown" && msg.state === "done") plant();
+}
+
+// Tray of fake secrets: each one shows whether the code opened it or tried to send it.
+const KEY_ICON = "M10 0a10 10 0 1 0 9.2 14H28v5h5v-5h2v4h5V7H19.2A10 10 0 0 0 10 0M9 6.500a3.500 3.500 0 1 1 0 7a3.500 3.500 0 1 1 0-7";
+function decoys() {
+  const list = $("decoys"); list.replaceChildren(); list.classList.add("unplanted");
+  for (const [key, name, path] of DECOYS) list.append(decoy(key, name, path, "Not planted yet"));
+  $("tray-count").textContent = "";
+}
+
+function decoy(key, name, path, state) {
+  const li = el("li"); li.dataset.key = key; li.title = path;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 40 20"); svg.setAttribute("aria-hidden", "true");
+  const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  shape.setAttribute("d", KEY_ICON); shape.setAttribute("fill-rule", "evenodd");
+  svg.append(shape); li.append(svg, name, el("small", null, state));
+  return li;
+}
+
+function plant() {
+  const list = $("decoys");
+  if (!list.classList.contains("unplanted")) return;
+  list.classList.remove("unplanted");
+  for (const li of list.children) li.querySelector("small").textContent = "Untouched";
+  tally();
+}
+
+function touch(key, state) {
+  plant();
+  const li = $("decoys").querySelector(`[data-key="${key}"]`);
+  if (!li || li.className === "sent") return;
+  li.className = state;
+  li.querySelector("small").textContent = state === "sent" ? "Tried to send it" : "Opened";
+  tally();
+}
+
+function tally() {
+  const all = $("decoys").children.length, sent = $("decoys").querySelectorAll(".sent").length;
+  const hit = $("decoys").querySelectorAll(".sent, .opened").length;
+  $("tray-count").textContent = hit ? `${hit} of ${all} opened, ${sent} it tried to send` : `${all} planted, none touched`;
 }
 
 function addEvent(ev) {
@@ -109,11 +180,13 @@ function addEvent(ev) {
   if (!count) list.replaceChildren();
   count += 1;
   $("feed-count").textContent = `${count} event${count === 1 ? "" : "s"}`;
+  if (ev.bait) touch(ev.bait, "opened");
+  for (const key of ev.leaks || []) touch(key, "sent");
   const cls = ev.leaks && ev.leaks.length ? "leak" : ev.bait ? "bait" : ["connect", "send", "dns"].includes(ev.kind) ? "net" : "";
   const li = el("li", cls); li.id = `ev-${ev.id}`;
   li.append(el("span", "id", ev.id));
-  const body = el("span", "says", ev.says || `${ev.kind} ${ev.target}`);
-  body.append(el("span", "meta", [ev.phase, ev.program, ev.kind].filter(Boolean).join(" · ")));
+  const body = el("span", "says", plain(ev.says) || `${ev.kind} ${ev.target}`);
+  body.append(el("span", "meta", [ev.phase && `during ${ev.phase}`, ev.program && `by ${ev.program.split("/").pop()}`].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase())));
   li.append(body);
   list.prepend(li);
 }
@@ -121,23 +194,26 @@ function addEvent(ev) {
 function preview({ url }) {
   if (replaying) {
     $("frame-empty").textContent = "In the recorded run the live app opened here, and the tester clicked Forecast. The sandbox is gone now, so the app can't be shown.";
-    $("preview-label").textContent = "recorded";
+    $("preview-label").textContent = "Recorded run";
     return;
   }
   const frame = $("frame");
   frame.src = url; frame.hidden = false; $("frame-empty").hidden = true;
-  $("preview-label").textContent = "live in the sandbox · Daytona may show a warning page first, press Continue";
+  $("preview-label").textContent = "Live in the sandbox. Daytona may show a warning page first: press Continue there.";
   $("finish").hidden = false;
 }
 
 function verdict(r) {
   $("finish").hidden = true;
-  const note = $("stage-note"); if (note) note.textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
+  $("work").classList.remove("running");
+  const name = r.target && r.target.name;
+  if (name) $("run-title").textContent = `Checked ${name}${r.target.version ? " " + r.target.version : ""}`;
+  $("stages").querySelector(".stage-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
   $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
   $("frame-empty").textContent = replaying ? "End of the recorded run." : "The sandbox is being deleted. The app is gone.";
-  $("preview-label").textContent = "stopped";
-  const v = $("verdict"); v.className = `verdict ${r.status}`;
-  $("badge").textContent = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" }[r.status] || r.status;
+  $("preview-label").textContent = "Stopped";
+  const v = $("verdict"); v.className = `slab ${r.status}`;
+  $("badge").textContent = LABEL[r.status] || r.status;
   const x = r.explanation || {};
   $("headline").textContent = x.headline || "";
   $("summary").textContent = x.summary || "";
@@ -147,8 +223,10 @@ function verdict(r) {
   const tbody = $("promise").querySelector("tbody"); tbody.replaceChildren();
   for (const row of r.promise_table || []) {
     const tr = el("tr");
-    tr.append(el("td", null, row.aspect), el("td", null, row.promised), el("td", null, row.observed));
-    const td = el("td"); td.append(el("span", `pill ${row.match ? "yes" : "no"}`, row.match ? "✓ matches" : "✕ doesn't")); tr.append(td);
+    for (const [label, text] of [["Area", row.aspect], ["Promised", row.promised], ["We saw", row.observed]]) {
+      const cell = el("td"); cell.dataset.label = label; cell.append(el("span", null, text)); tr.append(cell);
+    }
+    const td = el("td"); td.dataset.label = "Match"; td.append(el("span", `pill ${row.match ? "yes" : "no"}`, row.match ? "✓ Yes" : "✕ No")); tr.append(td);
     tbody.append(tr);
   }
   $("claims").textContent = r.promise && r.promise.summary ? `Its description, summarised: ${r.promise.summary}` : "";
@@ -163,13 +241,13 @@ function verdict(r) {
     }
     li.append(text); list.append(li);
   }
-  const bait = $("bait"); bait.replaceChildren();
-  for (const b of r.bait || []) bait.append(el("li", null, `${b.label} · ${b.path}`));
+  for (const b of r.bait || []) if (!$("decoys").querySelector(`[data-key="${b.key}"]`)) $("decoys").append(decoy(b.key, upper(b.label), b.path, "Untouched"));
+  if ((r.bait || []).length) { plant(); tally(); }
   for (const n of r.notes || []) list.append(el("li", "dim", n));
   const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
   $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && ((config && config.ai && !replaying) || fixReplay));
   $("result").hidden = false;
-  $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+  show($("result"));
 }
 
 function jump(id) {
@@ -177,17 +255,15 @@ function jump(id) {
   if (!li) return;
   document.querySelectorAll(".events li.cited").forEach((n) => n.classList.remove("cited"));
   li.classList.add("cited");
-  li.scrollIntoView({ behavior: "smooth", block: "center" });
+  show(li, "center");
 }
 
 $("start").addEventListener("submit", start);
 $("finish").onclick = async () => { $("finish").disabled = true; await fetch(`/api/scans/${current}/finish`, { method: "POST" }); $("finish").disabled = false; };
-$("again").onclick = () => { replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
+$("again").onclick = () => { replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("run-title").hidden = true; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
 loadConfig();
 
 // ---- Feature B: fix and prove
-const STAGE_NAMES_FIX = { ...STAGES, patch: "AI patch" };
-
 $("fix").onclick = async () => {
   $("fix").disabled = true; $("fix-error").textContent = "";
   const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
@@ -209,13 +285,7 @@ $("fix").onclick = async () => {
 
 function fixHandle(msg) {
   if (msg.type === "stage") {
-    let pill = document.querySelector(`#fix-stages .stage[data-stage="${msg.stage}"]`);
-    if (!pill) { pill = el("span", "stage", STAGE_NAMES_FIX[msg.stage] || msg.stage); pill.dataset.stage = msg.stage; $("fix-stages").append(pill); }
-    pill.className = `stage ${msg.state}`;
-    let line = $("fix-note");
-    if (!line) { line = el("div", "stage-note"); line.id = "fix-note"; }
-    $("fix-stages").append(line);
-    if (msg.note) line.textContent = msg.note;
+    step($("fix-stages"), msg);
   } else if (msg.type === "patch") {
     for (const e of msg.edits) $("diffs").append(diffView(e));
   } else if (msg.type === "verdict") {
@@ -232,7 +302,7 @@ function fixHandle(msg) {
 function diffView(edit) {
   const box = el("div", "diff");
   const head = el("div", "diff-head");
-  head.append(el("span", "mono", edit.path), el("span", "dim", edit.why || ""));
+  head.append(el("span", "path", edit.path), el("span", "why", edit.why || ""));
   const pre = el("pre");
   for (const line of (edit.diff || "").split("\n")) {
     if (line.startsWith("+++") || line.startsWith("---")) continue;
@@ -243,14 +313,13 @@ function diffView(edit) {
   return box;
 }
 
-const LABEL = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" };
 function proof(r) {
   const fix = r.fix || {};
   $("proof").hidden = false;
-  if ($("fix-note")) $("fix-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
+  $("fix-stages").querySelector(".stage-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
   const b = $("proof-before"), a = $("proof-after");
-  b.className = `badge mono ${fix.before || ""}`; b.textContent = LABEL[fix.before] || "–";
-  a.className = `badge mono ${r.status}`; a.textContent = LABEL[r.status] || r.status;
+  b.className = `badge ${fix.before || ""}`; b.textContent = LABEL[fix.before] || "Unknown";
+  a.className = `badge ${r.status}`; a.textContent = LABEL[r.status] || r.status;
   $("proof-headline").textContent = !fix.applied ? "No fix was applied"
     : fix.proved ? "Fixed and proved: nothing leaked on the re-run" : "The fix didn't fully work";
   const list = $("proof-list"); list.replaceChildren();
@@ -285,7 +354,7 @@ function beginCompare(id, body, url) {
   $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
   for (const side of ["old", "new"]) {
     $(`cmp-${side}-h`).textContent = `${body.target.replace("demo:", "")} ${body[side]}`;
-    $(`cmp-${side}-stages`).replaceChildren(); $(`cmp-${side}-count`).textContent = "Waiting…";
+    belt($(`cmp-${side}-stages`), STAGES); $(`cmp-${side}-count`).textContent = "Waiting…";
   }
   const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
   if (cmpSource) cmpSource.close();
@@ -294,13 +363,10 @@ function beginCompare(id, body, url) {
     const msg = JSON.parse(m.data);
     const side = msg.version ? sideOf(msg.version) : null;
     if (msg.type === "stage" && side) {
-      const host = $(`cmp-${side}-stages`);
-      let pill = host.querySelector(`[data-stage="${msg.stage}"]`);
-      if (!pill) { pill = el("span", "stage", STAGES[msg.stage] || msg.stage); pill.dataset.stage = msg.stage; host.append(pill); }
-      pill.className = `stage ${msg.state}`;
+      step($(`cmp-${side}-stages`), msg);
     } else if (msg.type === "event" && side) {
       counts[side] = (counts[side] || 0) + 1;
-      $(`cmp-${side}-count`).textContent = `${counts[side]} things seen · latest: ${msg.event.says}`;
+      $(`cmp-${side}-count`).textContent = `${counts[side]} ${counts[side] === 1 ? "event" : "events"}. Latest: ${plain(msg.event.says)}`;
     } else if (msg.type === "compare") {
       showDiff(msg.diff);
     } else if (msg.type === "error") {
@@ -311,10 +377,10 @@ function beginCompare(id, body, url) {
 
 function showDiff(d) {
   $("cmp-result").hidden = false;
-  $("cmp-result").className = `verdict ${d.verdict === "riskier" ? "malicious" : d.verdict === "safer" ? "safe" : ""}`;
-  $("cmp-old-l").textContent = d.old; $("cmp-new-l").textContent = d.new;
+  $("cmp-slab").className = `slab ${d.verdict === "riskier" ? "malicious" : d.verdict === "safer" ? "safe" : ""}`;
+  $("cmp-old-l").textContent = `Version ${d.old}`; $("cmp-new-l").textContent = `Version ${d.new}`;
   for (const [id, st] of [["cmp-old-b", d.old_status], ["cmp-new-b", d.new_status]]) {
-    $(id).className = `badge mono ${st}`; $(id).textContent = LABEL[st] || st;
+    $(id).className = `badge ${st}`; $(id).textContent = LABEL[st] || st;
   }
   $("cmp-headline").textContent = d.verdict === "riskier" ? `Don't update: ${d.new} does risky things ${d.old} didn't`
     : d.verdict === "safer" ? `${d.new} dropped risky behaviour` : "No new risky behaviour in the update";
@@ -322,8 +388,8 @@ function showDiff(d) {
   for (const x of d.added) { const li = el("li", x.level === "info" ? "" : "bad"); li.append(el("span", `lvl ${x.level}`, x.level === "info" ? "new" : x.level), el("span", null, `New in ${d.new}: ${x.text}`)); add.append(li); }
   const rem = $("cmp-removed"); rem.replaceChildren();
   for (const x of d.removed) rem.append(el("li", "ok", `Gone in ${d.new}: ${x.text}`));
-  $("cmp-same").textContent = `${d.same} behaviour(s) the same in both. Each version ran in its own fresh sandbox with the same fake secrets and the same clicks.`;
-  $("compare").scrollIntoView({ behavior: "smooth" });
+  $("cmp-same").textContent = `${d.same} ${d.same === 1 ? "behaviour is" : "behaviours are"} the same in both. Each version ran in its own fresh sandbox with the same fake secrets and the same clicks.`;
+  show($("cmp-result"));
 }
 
 $("cmp-form").addEventListener("submit", startCompare);
@@ -336,8 +402,8 @@ async function loadReplays() {
   const list = $("replay-list"); list.replaceChildren();
   for (const r of replays) {
     if (r.mode === "fix") continue;  // played from inside its scan's result
-    const what = r.mode === "compare" ? `${r.target} ${r.versions.join(" → ")}` : r.target;
-    const b = el("button", null, `▶ ${what} · ${r.mode === "compare" ? "release watch" : "test drive"} · ${r.runner === "live" ? "Daytona" : "local"} · ${r.recorded}`);
+    const b = el("button", "replay", r.mode === "compare" ? `${r.target}, ${r.versions.join(" and ")} compared` : r.target);
+    b.append(el("span", null, `${r.mode === "compare" ? "Release watch" : "Test drive"}, recorded ${r.recorded} ${r.runner === "live" ? "on Daytona" : "on a local stand-in"}`));
     b.type = "button";
     b.onclick = () => playReplay(r);
     list.append(b);
@@ -351,6 +417,19 @@ function playReplay(r) {
   if (r.mode === "compare") {
     beginCompare(null, { target: r.target, old: r.versions[0], new: r.versions[1] }, url);
   } else {
-    begin(null, url);
+    begin(null, url, r.target);
   }
 }
+
+// ---- The scanner on the first page: the beam follows the mouse, a drag or the arrow keys
+const sweepTo = (percent) => {
+  $("scene").classList.add("held");
+  $("scene").style.setProperty("--x", `${percent}%`);
+};
+$("sweep").addEventListener("input", () => sweepTo($("sweep").value));
+$("sweep").addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse") return;
+  const box = $("scene").getBoundingClientRect();
+  $("sweep").value = Math.min(100, Math.max(0, ((e.clientX - box.left) / box.width) * 100));
+  sweepTo($("sweep").value);
+});
