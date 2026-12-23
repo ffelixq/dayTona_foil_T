@@ -26,10 +26,10 @@ It uses the public SafeRun at `https://daytonafoilt-production.up.railway.app` b
 |---|---|
 | Malicious | The command is blocked and Claude is told why |
 | Suspicious | You are asked, with the findings |
-| Not checked (SafeRun is off, busy, out of checks, or can't test that kind of thing) | You are asked, and told it was not checked |
+| Not checked (SafeRun is off, busy, out of checks, or can't test that kind of thing) | You are asked, and told why it was not checked and what to do next |
 | No concerns found | Claude Code's normal permission rules carry on. The guard never approves anything for you |
 
-If nobody is there to answer, as with `claude -p`, Claude Code refuses the command. If the guard itself crashes or times out, the command is blocked. A check usually takes 15 to 35 seconds, and the same target isn't tested again for 15 minutes.
+If nobody is there to answer, as with `claude -p`, Claude Code refuses the command. If the guard itself crashes or times out, the command is blocked. A check usually takes 15 to 35 seconds, and the same target isn't tested again for 15 minutes. If SafeRun is asleep, the guard waits up to 45 seconds for it to wake. If a restart loses a check, the guard starts it once more.
 
 ### What it checks
 
@@ -42,7 +42,7 @@ If nobody is there to answer, as with `claude -p`, Claude Code refuses the comma
 
 ### What it asks you about, because SafeRun can't test it
 
-Private repos and other Git hosts, version ranges and extras (`foo@^2`, `foo[bar]`), custom package registries, `curl ... | sh`, local packages, `claude plugin install`, and `gem`, `cargo`, `go`, `composer` and `conda` installs.
+Private repos and other Git hosts, version ranges and extras (`foo@^2`, `foo[bar]`), custom package registries, `curl ... | sh`, local packages, `claude plugin install`, downloads of other programs and archives with `curl` or `wget`, and `gem`, `cargo`, `go`, `composer` and `conda` installs.
 
 ### What it doesn't see
 
