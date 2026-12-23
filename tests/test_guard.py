@@ -68,7 +68,7 @@ def test_project_must_match_its_github_copy(tmp_path):
     def same(url):
         asked.append(url)
         return b"{}"
-    assert project.source(str(tmp_path), same) == ("https://github.com/a/b/tree/main", "")
+    assert project.source(str(tmp_path), same) == ("https://github.com/a/b/tree/main", "", "")
     assert asked == ["https://raw.githubusercontent.com/a/b/main/package.json"]
     assert project.source(str(tmp_path), lambda url: b'{"x":1}')[0] is None
     assert project.source(str(tmp_path), lambda url: None)[0] is None
