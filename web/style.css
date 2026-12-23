@@ -2,7 +2,7 @@
    Blue = ordinary activity. Orange = touched a fake secret. Red = tried to send one. Green = clean. */
 @font-face { font-family: "Archivo"; src: url("fonts/archivo.woff2") format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
 @font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
-@property --x { syntax: "<percentage>"; inherits: true; initial-value: 58%; }
+@property --x { syntax: "<percentage>"; inherits: true; initial-value: 51%; }
 
 :root {
   color-scheme: light;
@@ -39,7 +39,8 @@ button.ghost:hover { background: var(--ink); color: #fff; }
 .error:empty { display: none; }
 .demos { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 16px; align-items: baseline; color: var(--soft); }
 .demos button { padding: 6px 0; border: 0; background: none; color: var(--blue); text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 4px; }
-.demos button:hover { color: var(--ink); }
+.demos a { color: var(--blue); font-weight: 650; text-underline-offset: 4px; }
+.demos button:hover, .demos a:hover { color: var(--ink); }
 
 /* ---- Header */
 .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px var(--gutter); }
@@ -55,7 +56,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 0 var(--gutter); }
 .row { display: flex; gap: 8px; }
 .row button { flex: none; }
 .scan { margin: 0; }
-.scene { position: relative; --x: 58%; animation: sweep 2.4s cubic-bezier(0.6, 0, 0.2, 1) 0.3s backwards; }
+.scene { position: relative; --x: 51%; animation: sweep 2.4s cubic-bezier(0.6, 0, 0.2, 1) 0.3s backwards; }
 .scene.held { animation: none; }
 @keyframes sweep { from { --x: 0%; } 55% { --x: 88%; } }
 .scene svg { display: block; width: 100%; }
@@ -101,7 +102,8 @@ figcaption { margin-top: 22px; font-size: 0.95rem; color: var(--soft); max-width
 
 .work { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 28px 32px; }
 .tray { grid-column: 1 / -1; background: var(--ice); margin: 0 calc(var(--gutter) * -1); padding: 18px var(--gutter) 20px; }
-.tray h2 span { font-stretch: 100%; font-weight: 500; font-size: 0.95rem; letter-spacing: 0; color: var(--soft); margin-left: 8px; }
+.tray h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
+.tray h2 span { font-stretch: 100%; font-weight: 500; font-size: 0.95rem; letter-spacing: 0; color: var(--soft); display: inline-block; margin-right: 8px; }
 .decoys { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; list-style: none; padding: 0; margin: 14px 0 0; }
 .decoys li { position: relative; padding: 10px 12px; background: #fff; border: 3px solid transparent; line-height: 1.3; font-weight: 650; }
 .decoys svg { display: block; width: 40px; height: 20px; margin-bottom: 8px; fill: var(--blue); }

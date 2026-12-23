@@ -17,6 +17,7 @@ const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
 const show = (node, block = "start") => node.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", block });
 // The server starts each line with an emoji. The page marks rows with colour and words instead.
 const plain = (says) => (says || "").replace(/^[^\p{L}\p{N}"'~.\/<]+/u, "");
+const day = (iso) => { const d = new Date(`${iso}T00:00`); return isNaN(d) ? iso : d.toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" }); };
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 let current = null, source = null, count = 0, config = null, fixSource = null;
 let replays = [], replaying = null;
@@ -37,7 +38,7 @@ async function loadConfig() {
       box.append(b);
     }
     if (cfg.demos.includes("sunny-weather")) {
-      const a = el("a", "mono dim", "Testing the browser extension? Download sunny-weather.zip");
+      const a = el("a", null, "Test the browser extension with sunny-weather.zip");
       a.href = "/downloads/demo/sunny-weather.zip"; a.id = "demo-download";
       box.append(a);
     }
@@ -91,7 +92,7 @@ function begin(id, url, target) {
   $("run-title").hidden = false; $("compare").hidden = true;
   $("intro").hidden = true; $("stages").hidden = false; $("work").hidden = false;
   $("replay-banner").hidden = !replaying;
-  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${replaying.recorded}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
   source = new EventSource(url || `/api/scans/${id}/events`);
   source.onmessage = (m) => handle(JSON.parse(m.data));
   source.onerror = () => { /* EventSource reconnects and resumes from the last id */ };
@@ -128,9 +129,16 @@ const STATE_WORDS = { running: "in progress", done: "done", failed: "failed" };
 function step(host, { stage: name, state, note }) {
   let li = host.querySelector(`.stage[data-stage="${name}"]`);
   if (!li) { li = el("li", "stage"); li.dataset.stage = name; li.append(el("span", null, STAGES[name] || name)); host.querySelector(".belt").append(li); }
+  // Some runs skip a step (local demos have no cloud sandbox), so drop earlier steps that never started.
+  for (let prev = li.previousElementSibling; prev;) {
+    const before = prev.previousElementSibling;
+    if (prev.className === "stage") prev.remove();
+    prev = before;
+  }
   li.className = `stage ${state}`;
   li.title = `${li.textContent}: ${STATE_WORDS[state] || state}`;
   li.setAttribute("aria-label", li.title);
+  if (name === "verdict" && state === "done") note = "Finished";
   if (note) host.querySelector(".stage-note").textContent = note;
 }
 
@@ -177,7 +185,7 @@ function touch(key, state) {
 function tally() {
   const all = $("decoys").children.length, sent = $("decoys").querySelectorAll(".sent").length;
   const hit = $("decoys").querySelectorAll(".sent, .opened").length;
-  $("tray-count").textContent = hit ? `${hit} of ${all} opened, ${sent} it tried to send` : `${all} planted, none touched`;
+  $("tray-count").textContent = hit ? `It opened ${hit} of ${all}${sent ? ` and tried to send ${sent}` : ""}` : `${all} planted, none touched`;
 }
 
 function addEvent(ev) {
@@ -204,7 +212,8 @@ function preview({ url }) {
   }
   const frame = $("frame");
   frame.src = url; frame.hidden = false; $("frame-empty").hidden = true;
-  $("preview-label").textContent = "Live in the sandbox. Daytona may show a warning page first: press Continue there.";
+  $("preview-label").textContent = config && config.live
+    ? "Live in the sandbox. Daytona may show a warning page first: press Continue there." : "Live in the local demo sandbox.";
   $("finish").hidden = false;
 }
 
@@ -358,7 +367,7 @@ async function startCompare(e) {
 function beginCompare(id, body, url) {
   $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
   $("replay-banner").hidden = !replaying;
-  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${replaying.recorded}, ${replaying.runner === "live" ? "real Daytona sandboxes" : "local stand-in sandboxes"}). Nothing is running now.`;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandboxes" : "local stand-in sandboxes"}). Nothing is running now.`;
   $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
   for (const side of ["old", "new"]) {
     $(`cmp-${side}-h`).textContent = `${body.target.replace("demo:", "")} ${body[side]}`;
@@ -411,7 +420,7 @@ async function loadReplays() {
   for (const r of replays) {
     if (r.mode === "fix") continue;  // played from inside its scan's result
     const b = el("button", "replay", r.mode === "compare" ? `${r.target}, ${r.versions.join(" and ")} compared` : r.target);
-    b.append(el("span", null, `${r.mode === "compare" ? "Release watch" : "Test drive"}, recorded ${r.recorded} ${r.runner === "live" ? "on Daytona" : "on a local stand-in"}`));
+    b.append(el("span", null, `${r.mode === "compare" ? "Release watch" : "Test drive"}, recorded ${day(r.recorded)} ${r.runner === "live" ? "on Daytona" : "on a local stand-in"}`));
     b.type = "button";
     b.onclick = () => playReplay(r);
     list.append(b);
