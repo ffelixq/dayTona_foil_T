@@ -48,9 +48,6 @@ SENSITIVE = re.compile(
 LOCAL_HOSTS = ("127.", "0.0.0.0", "::1", "::ffff:127.")
 
 
-# Names that suggest a secret in someone's home folder say nothing inside a project: "seed.ts" fills a
-# database and "password.js" checks one. In there, only files that hold real keys count.
-PROJECT_SECRET = re.compile(r"(/\.env($|\.(?!example|sample|template|dist)[\w.-]+$)|/\.(npmrc|pypirc|netrc)$|/id_(rsa|ed25519)$)", re.I)
 TRAP_PORTS = ("53", "80", "443", "8899")
 
 
@@ -239,9 +236,11 @@ class TraceParser:
         return bait.key if bait else None
 
     def _is_sensitive(self, path: str) -> bool:
+        """Whether a path is likely a person's secret. Files the project brought with it never are: "seed.ts"
+        fills a database, and a committed .env is its author's. The bait in there is matched by exact path."""
         inside = self.project and path.startswith(self.project.rstrip("/") + "/")
         if inside or any(part in path for part in ("/node_modules/", "/site-packages/", "/.venv-saferun/")):
-            return bool(PROJECT_SECRET.search(path))
+            return False
         return bool(SENSITIVE.search(path))
 
     def _own_config(self, pid: str, path: str) -> bool:

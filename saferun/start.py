@@ -125,7 +125,13 @@ def _example(scripts: list[str], readme: str, run) -> str | None:
     """The first command in the README that uses one of the project's own programs, else --help."""
     if not scripts:
         return None
+    fenced = False
     for line in (readme or "").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if not fenced and not re.match(r"^(\s{3,}|\t|\s*[$>%]\s)", line):
+            continue  # prose, not an example
         line = re.sub(r"^\s*(?:[$>%]\s+)?(?:npx\s+(?:--yes\s+|-y\s+)?)?", "", line).split(" #", 1)[0].strip()
         first, _, rest = line.partition(" ")
         if first in scripts and rest.strip() and len(line) <= 200 and not UNSAFE_IN_EXAMPLE.search(line):

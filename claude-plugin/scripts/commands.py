@@ -23,6 +23,15 @@ class Item:
     kind: str      # check | project | unknown
     value: str
     why: str = ""
+    next: str = ""  # what the person can do about it
+
+
+LOOK = "Read it yourself first, or use a public GitHub, npm or PyPI source instead."
+SPELL_OUT = "Ask Claude to write the full name in the command, then try again."
+EXACT = "Name one exact version, such as {}, then try again."
+# Files people open or run. Ordinary data (JSON, images, web pages) isn't worth a question.
+RUNNABLE = re.compile(r"\.(zip|tar|tgz|tar\.(gz|xz|bz2)|7z|rar|whl|jar|exe|msi|dmg|pkg|deb|rpm|apk|appimage|sh|bash|ps1|bat|"
+                      r"py|js|mjs|bin|run|crx|xpi|vsix)$", re.I)
 
 
 @dataclass
@@ -323,13 +332,15 @@ class Finder:
         self.fetched: set[str] = set()   # names of files this command downloaded so far
         self.cloned = False
 
-    def add(self, kind: str, value: str, why: str = "") -> None:
-        item = Item(kind, value, why)
+    def add(self, kind: str, value: str, why: str = "", next: str = "") -> None:
+        item = Item(kind, value, why, next)
         if item not in self.items:
             self.items.append(item)
 
-    def unknown(self, value: str, why: str) -> None:
-        self.add("unknown", value, why)
+    def unknown(self, value: str, why: str, next: str = "") -> None:
+        if not next:
+            next = SPELL_OUT if "when the command runs" in why else LOOK
+        self.add("unknown", value, why, next)
 
     def project(self, folder: str) -> None:
         path = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(folder)))
@@ -418,6 +429,7 @@ class Finder:
     def fetch(self, args: list, segment: Segment) -> None:
         _, options = _args(args, {"-o", "--output", "-O", "--output-document"})
         named = [w.text for o in ("-o", "--output", "-O", "--output-document") for w in options.get(o, [])]
+        texts = [a.text for a in args]
         self.fetched |= {os.path.basename(n) for n in named + segment.writes if n}
         for arg in args:
             if "://" in arg.text:
@@ -426,6 +438,9 @@ class Finder:
                 target = download(arg.text, self.server)
                 if target:
                     self.add("check", target)
+                elif RUNNABLE.search(arg.text.split("?")[0].split("#")[0]) and "-I" not in texts and "--head" not in texts:
+                    self.unknown(f"a file from {_host(arg.text)}", "SafeRun can only test downloads that come from GitHub "
+                                 "archives, npm or PyPI")
 
     # ------------------------------------------------------------------ git
 
@@ -535,8 +550,8 @@ class Finder:
         if text.rfind("@") > 0:
             name, version = text[:text.rfind("@")], text[text.rfind("@") + 1:]
         if version and not re.fullmatch(r"[0-9A-Za-z.+_-]{1,64}", version):
-            self.unknown(f"npm package {name}", "it asks for a version range; name one exact version so SafeRun "
-                                                "tests the same code that gets installed")
+            self.unknown(f"npm package {name}", "it asks for a version range, so SafeRun might test different code "
+                                                "from what gets installed", EXACT.format(f"{name}@1.2.3"))
             return
         self.add("check", f"npm:{text}")
 
@@ -647,8 +662,8 @@ class Finder:
             self.add("check", f"pip:{text}")
         else:
             name = re.match(r"^[A-Za-z0-9._-]*", text)[0] or "a Python package"
-            self.unknown(f"Python package {name}", "it asks for extras or a version range; name one exact version "
-                         "(like name==1.2.3) so SafeRun tests the same code that gets installed")
+            self.unknown(f"Python package {name}", "it asks for extras or a version range, so SafeRun might test "
+                         "different code from what gets installed", EXACT.format(f"{name}==1.2.3"))
 
     def python_tool(self, program: str, args: list) -> None:
         plain, options = _args(args, self.PIP_VALUES)

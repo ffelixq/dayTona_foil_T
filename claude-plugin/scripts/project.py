@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.error
 import urllib.request
 from urllib.parse import quote
 
@@ -25,32 +26,53 @@ def _read(path: str, limit: int = 5_000_000) -> bytes | None:
         return None
 
 
+class Offline(Exception):
+    """GitHub couldn't be reached, so the files couldn't be compared."""
+
+
 def published(url: str) -> bytes | None:
+    """The file on GitHub, or None if it isn't there (or the repo is private)."""
     try:
         with urllib.request.urlopen(url, timeout=10) as response:
             return response.read(5_000_000)
-    except (OSError, ValueError):
-        return None
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise Offline from error
+    except Exception as error:  # noqa: BLE001 - offline, cut off or garbled
+        raise Offline from error
 
 
-def source(folder: str, get=published) -> tuple[str | None, str]:
-    """(target, "") when SafeRun can test this folder's published copy, else (None, why not)."""
+REVIEW = "Look at which packages it lists before going on."
+
+
+def source(folder: str, get=published) -> tuple[str | None, str, str]:
+    """(target, "", "") when SafeRun can test this folder's published copy, else (None, why not, what to do)."""
     present = [name for name in MANIFESTS if os.path.isfile(os.path.join(folder, name))]
     if not present:
-        return None, "SafeRun couldn't find which packages it would install"
+        return None, "SafeRun couldn't find which packages it would install", REVIEW
     config = (_read(os.path.join(folder, ".git", "config")) or b"").decode("utf-8", "replace")
     match = re.search(r'\[remote "origin"\][^\[]*?\burl\s*=\s*(\S+)', config)
     repo = github(match[1]) if match else None
     if not repo:
-        return None, "this folder isn't the top of a public GitHub repo, so SafeRun has nothing to test it against"
+        return None, "this folder isn't the top of a public GitHub repo, so SafeRun has nothing to test it against", REVIEW
     head = (_read(os.path.join(folder, ".git", "HEAD")) or b"").decode("utf-8", "replace").strip()
     branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
     if not branch:
-        return None, "this folder isn't on a branch SafeRun can download"
+        return None, "this folder isn't on a branch SafeRun can download", \
+            "Switch to a branch that is on GitHub, then try again."
     repo = repo.split("/tree/")[0]
     base = repo.replace("https://github.com/", "https://raw.githubusercontent.com/") + "/" + quote(branch) + "/"
     for name in present:
-        if get(base + name) != _read(os.path.join(folder, name)):
-            return None, (f"{name} here differs from the copy on GitHub (or the repo is private), so testing the "
-                          "GitHub copy wouldn't cover what gets installed")
-    return f"{repo}/tree/{branch}", ""
+        try:
+            copy = get(base + name)
+        except Offline:
+            return None, "GitHub didn't answer, so SafeRun couldn't compare this folder with its published copy", \
+                "Check your internet connection and try again."
+        if copy is None:
+            return None, f"{name} isn't on GitHub for this branch, or the repo is private", \
+                "Push it to a public repo first, or look at which packages it lists."
+        if copy != _read(os.path.join(folder, name)):
+            return None, (f"{name} here differs from the copy on GitHub, so testing the GitHub copy wouldn't cover "
+                          "what gets installed"), "Look at what changed in it before going on."
+    return f"{repo}/tree/{branch}", "", ""

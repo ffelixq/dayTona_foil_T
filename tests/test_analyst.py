@@ -38,6 +38,7 @@ def test_retries_after_rate_limit_then_falls_back(monkeypatch):
     mock, calls = transport([(429, {"error": "rate"}), (200, {"summary": "x", "network": "none"})])
     promise, ok = run(Analyst(LLMConfig("k"), transport=mock).promise("readme", "{}"))
     assert ok and len(calls) == 2 and calls[1]["model"] == calls[0]["model"]   # waited, same model
+    analystmod.CACHE.clear()   # same question again would be answered from memory
     mock, calls = transport([(404, {}), (404, {}), (200, {"summary": "x", "network": "none"})])
     promise, ok = run(Analyst(LLMConfig("k"), transport=mock).promise("readme", "{}"))
     assert ok and len(calls) == 3 and calls[2]["model"] != calls[0]["model"]   # moved to the fallback

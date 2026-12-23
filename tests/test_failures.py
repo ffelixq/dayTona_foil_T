@@ -240,3 +240,46 @@ def test_daily_limit_does_not_use_up_the_hour(live, monkeypatch):
     r = live.post("/api/scans", json={"target": "npm:a"})
     assert r.status_code == 429 and "today's free checks" in r.json()["detail"] and "hour" in r.json()["detail"]
     assert all(not v for v in appmod.RECENT.values())
+
+
+def test_ai_answers_are_reused_and_an_empty_allowance_is_not_asked_again():
+    asked = []
+
+    def handler(request):
+        asked.append(json.loads(request.content)["model"])
+        if len(asked) == 1:
+            return httpx.Response(429, json={}, headers={"retry-after": "3600"})   # small model out for the day
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"headline": "x"}'}}]})
+    config = LLMConfig(base_url="https://api.groq.test/openai/v1", api_key="k", model="big", fallback_model="small")
+    a = Analyst(config, transport=httpx.MockTransport(handler))
+    first = asyncio.run(a._chat("sys", "same question", light=True))
+    again = asyncio.run(a._chat("sys", "same question", light=True))
+    other = asyncio.run(a._chat("sys", "new question", light=True))
+    assert first == again == other == {"headline": "x"}
+    assert asked == ["small", "big", "big"]     # no retry on the empty one, reused answer, small skipped
+
+
+def test_fixed_version_download_and_when_it_is_gone(live):
+    import io, tarfile, zipfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for name, text in {"./package.json": b"{}", "./server.js": b"ok"}.items():
+            info = tarfile.TarInfo(name); info.size = len(text); tar.addfile(info, io.BytesIO(text))
+        link = tarfile.TarInfo("./evil"); link.type = tarfile.SYMTYPE; link.linkname = "/etc/passwd"; tar.addfile(link)
+    scanmod.keep_bundle("abcdef123456", "ffelixq/weather", raw.getvalue())
+    r = live.get("/api/scans/abcdef123456/fixed.zip")
+    assert r.status_code == 200 and "weather-fixed.zip" in r.headers["content-disposition"]
+    assert sorted(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == ["weather-fixed/package.json", "weather-fixed/server.js"]
+    gone = live.get("/api/scans/0123456789ab/fixed.zip")
+    assert gone.status_code == 404 and "no longer kept" in gone.json()["detail"]
+    scanmod.BUNDLES.clear()
+
+
+def test_only_a_proven_fix_can_be_tried(live):
+    scan = appmod.Scan("feedfeedfeed", Target("github", "a/b", None, "https://github.com/a/b"), "live", mode="fix")
+    scan.report, scan.done = {"fix": {"proved": False}}, True
+    appmod.SCANS[scan.id] = scan
+    assert live.post("/api/scans/feedfeedfeed/try", json={}).status_code == 400
+    scan.report = {"fix": {"proved": True}}
+    gone = live.post("/api/scans/feedfeedfeed/try", json={})
+    assert gone.status_code == 404 and "no longer kept" in gone.json()["detail"]

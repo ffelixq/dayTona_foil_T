@@ -252,9 +252,10 @@ async def fetch(s: Session) -> bool:
             return False
     elif t.kind == "npm":
         spec = shlex.quote(t.name + (f"@{t.version}" if t.version else ""))
+        # stderr apart: npm's notices ("new major version available") must not be read as the file name
         result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error --no-update-notifier "
-                            f">/dev/null 2>/tmp/pack.txt && tar xzf *.tgz --strip-components=1 && rm -f *.tgz; "
-                            f"rc=$?; cat /tmp/pack.txt; exit $rc", timeout=120)
+                            f">/tmp/pack.txt 2>/tmp/pack.err && tar xzf ./*.tgz --strip-components=1 && rm -f ./*.tgz; "
+                            f"rc=$?; cat /tmp/pack.err; exit $rc", timeout=120)
         if result.exit_code != 0:
             s.fetch_error = fetch_problem("npm", result.output, t.version)
             return False
@@ -656,6 +657,11 @@ async def install(s: Session, watcher: "Watcher") -> bool:
         last = tail[-1].strip()[:160] if tail else ""
         why = ("Installation failed with an error, so some of its behaviour may not have shown up."
                + (f" Last message: {last}" if last else ""))
+        wanted = sorted({str(e.get("host")) for e in s.events if e.get("phase") == "install" and not e.get("local")
+                         and e["kind"] in ("connect", "send") and e.get("host")})
+        if wanted:
+            why += (f" It tried to download from {', '.join(wanted[:3])} while installing, and SafeRun keeps the "
+                    "internet off at that point.")
         await s.stage("install", "failed", why)
         s.notes.append(why)
         return False
@@ -700,7 +706,7 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
             if s.visits and not any(200 <= v.get("status", 0) < 500 for v in s.visits):
                 run_completed = False
                 last = await _last_line(s)
-                s.notes.append("The app opened, but every page SafeRun tried failed with a server error, so it couldn't "
+                s.notes.append("The app opened, but no page SafeRun tried would load, so it couldn't "
                                "really be tried. It may need a database, settings or a build step."
                                + (f" Its last message: {last}" if last else ""))
         else:

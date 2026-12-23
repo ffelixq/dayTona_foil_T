@@ -23,7 +23,12 @@ EVAL = re.compile(r"(?<![-\w])eval ")   # the shell's eval, not node's --eval
 MAKERS = ("nodejs.org", "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
           "binaries.prisma.sh", "download.cypress.io", "cdn.playwright.dev", "playwright.download.prss.microsoft.com")
 MAKER_PATHS = ("https://storage.googleapis.com/chrome-for-testing-public/",
-               "https://googlechromelabs.github.io/chrome-for-testing/")
+               "https://storage.googleapis.com/chromium-browser-snapshots/",
+               "https://googlechromelabs.github.io/chrome-for-testing/",
+               # Ready-made binaries from the package's own GitHub releases
+               "https://github.com/TryGhost/node-sqlite3/releases/", "https://github.com/WiseLibs/better-sqlite3/releases/",
+               "https://github.com/kelektiv/node.bcrypt.js/releases/", "https://github.com/electron/electron/releases/",
+               "https://github.com/lovell/sharp-libvips/releases/", "https://github.com/sass/node-sass/releases/")
 ORDER = {"malicious": 3, "suspicious": 2, "safe": 1, "incomplete": 0}
 
 DEFAULT_PROMISE = {

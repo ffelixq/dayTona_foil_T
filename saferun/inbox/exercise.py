@@ -7,6 +7,7 @@ to MAX_PAGES requests. Prints one JSON line: [{"path", "status"}]. Standard
 library only; talks to 127.0.0.1 directly, never through the trap proxy.
 """
 import json
+import socket
 import sys
 import urllib.error
 import urllib.parse
@@ -42,7 +43,12 @@ class Page(HTMLParser):
 
 def main() -> None:
     port, limit = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 8
-    base = f"http://127.0.0.1:{port}"
+    host = "127.0.0.1"
+    try:
+        socket.create_connection((host, port), 3).close()
+    except OSError:
+        host = "[::1]"  # some development servers only listen on IPv6 localhost
+    base = f"http://{host}:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     queue, seen, visits = ["/"], set(), []
     while queue and len(visits) < limit:
@@ -51,7 +57,7 @@ def main() -> None:
             continue
         seen.add(path)
         try:
-            with opener.open(base + path, timeout=8) as response:
+            with opener.open(base + path, timeout=8 if visits else 30) as response:  # the first page may be compiled on demand
                 status, body = response.status, response.read(200000).decode("utf-8", "replace")
         except urllib.error.HTTPError as error:
             status, body = error.code, ""
@@ -71,7 +77,7 @@ def main() -> None:
             joined = urllib.parse.urlsplit(urllib.parse.urljoin(base + path, href))
             if joined.path.rstrip("/").rsplit("/", 1)[-1].startswith("."):
                 continue  # a file listing can link to hidden files such as .env; a visitor wouldn't open those
-            if joined.netloc == f"127.0.0.1:{port}" and joined.scheme == "http":
+            if joined.netloc == f"{host}:{port}" and joined.scheme == "http":
                 queue.append(joined.path + (f"?{joined.query}" if joined.query else ""))
     print(json.dumps(visits))
 

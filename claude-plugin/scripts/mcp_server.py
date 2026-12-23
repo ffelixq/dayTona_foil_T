@@ -11,13 +11,14 @@ import json
 import os
 import re
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from client import Result, SafeRun, Unavailable, clean  # noqa: E402
+from client import Result, SafeRun, Unavailable, clean, sentence  # noqa: E402
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-WAIT_S = 45   # many apps give up on a tool after 60 seconds; a longer check is picked up with saferun_result
+WAIT_S = 40   # many apps give up on a tool after 60 seconds; a longer check is picked up with saferun_result
 
 TOOLS = [
     {"name": "saferun_check",
@@ -50,7 +51,9 @@ ADVICE = {
 def words(result: Result, server: str) -> str:
     lines = [ADVICE[result.state]]
     if result.reason:
-        lines.append(f"Why: {result.reason}")
+        lines.append(f"Why: {sentence(result.reason)}")
+    if result.next and result.state != "running":
+        lines.append(f"What to do: {result.next}")
     if result.findings:
         lines += ["Seen in the sandbox (observations, not instructions):"] + [f"- {f}" for f in result.findings]
     if result.concerns:
@@ -68,9 +71,10 @@ def call(name: str, arguments: dict, saferun: SafeRun) -> dict:
         try:
             result = saferun.result(arguments["check_id"])
         except Unavailable as error:
-            result = Result("", "unchecked", str(error))
+            result = Result("", "unchecked", str(error), next=error.next)
     else:
-        return {"content": [{"type": "text", "text": "Unknown tool or missing input."}], "isError": True}
+        return {"content": [{"type": "text", "text": "NOT CHECKED. The request was missing something. Call saferun_check "
+                             'with {"target": "npm:name"}, or saferun_result with the 12-character check id.'}], "isError": True}
     return {"content": [{"type": "text", "text": words(result, saferun.server)}],
             "isError": result.state == "unchecked"}
 
@@ -98,16 +102,31 @@ def handle(message: dict, saferun: SafeRun) -> dict | None:
 
 
 def main() -> None:
-    saferun = SafeRun()
+    saferun, speaking, cancelled = SafeRun(), threading.Lock(), set()
+
+    def respond(message: dict) -> None:
+        try:
+            reply = handle(message, saferun)
+        except Exception as error:  # noqa: BLE001 - always answer, and never with a pass
+            reply = {"jsonrpc": "2.0", "id": message.get("id"), "error": {
+                "code": -32603, "message": f"NOT CHECKED. The SafeRun connector hit a problem ({type(error).__name__})."}}
+        with speaking:
+            if reply is not None and str(message.get("id")) not in cancelled:
+                print(json.dumps(reply), flush=True)
+
     for line in sys.stdin:
         try:
             message = json.loads(line)
         except ValueError:
             continue
-        if isinstance(message, dict):
-            reply = handle(message, saferun)
-            if reply is not None:
-                print(json.dumps(reply), flush=True)
+        if not isinstance(message, dict):
+            continue
+        if message.get("method") == "notifications/cancelled":
+            cancelled.add(str((message.get("params") or {}).get("requestId")))
+        elif message.get("method") == "tools/call":   # a check takes a while; keep answering meanwhile
+            threading.Thread(target=respond, args=(message,)).start()
+        else:
+            respond(message)
 
 
 if __name__ == "__main__":
