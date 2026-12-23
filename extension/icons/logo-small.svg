@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- For 16 and 32 px: edges sit on whole pixels, and the key is left out because it blurs. -->
+  <path fill="#d8a468" d="M8 4h7v9H8z"/>
+  <path fill="#1459c7" d="M1 4h7v9H1z"/>
+  <path fill="#c8102e" d="M7 1h2v14H7z"/>
+</svg>
