@@ -88,3 +88,22 @@ def test_explanation_is_told_the_secrets_were_fake():
     assert ok and said["next_step"].startswith("Don't install it. If you already did")
     system = calls[0]["messages"][0]["content"]
     assert "fake secrets" in system and "If you already installed it" in system
+
+
+def test_a_clean_result_never_vouches_for_the_tool():
+    import saferun.analyst as analystmod
+    verdict = {"status": "safe", "coverage": [], "findings": []}
+
+    def explain(answer):
+        analystmod.CACHE.clear()   # the same question would be answered from memory
+        mock, _ = transport([(200, answer)])
+        return run(Analyst(LLMConfig("k"), transport=mock).explain(verdict, {"summary": "Draws a cow."}, []))
+
+    said, ok = explain({"headline": "SafeRun confirms cowsay is harmless", "cited": [],
+                        "summary": "Cowsay draws a talking cow. It only started node. You can safely use cowsay.",
+                        "next_step": "You can safely use cowsay."})
+    assert ok and said["headline"] == "No concerns found in this run"
+    assert said["summary"] == "Cowsay draws a talking cow. It only started node."
+    assert "not a guarantee" in said["next_step"]
+    said, ok = explain({"headline": "x", "summary": "SafeRun confirms it is harmless!", "next_step": "y", "cited": []})
+    assert not ok and "while we watched" in said["summary"]   # nothing usable left, so the standard wording
