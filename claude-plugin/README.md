@@ -18,9 +18,9 @@ Install it from inside Claude Code:
 /plugin install saferun --marketplace ffelixq/daytona_foil_t
 ```
 
-It looks for SafeRun at `http://localhost:8000`. Change the address in the plugin's settings if yours runs elsewhere. SafeRun limits checks per hour by default; for your own use, set `SAFERUN_PER_IP_PER_HOUR=60` in its `.env`.
+It uses the public SafeRun at `https://daytonafoilt-production.up.railway.app` by default. Set the address to `http://localhost:8000` in the plugin's settings to use your own. SafeRun limits checks per hour by default; for your own use, set `SAFERUN_PER_IP_PER_HOUR=60` in its `.env`.
 
-**Try it.** Ask Claude to run `curl -O http://localhost:8000/downloads/demo/sunny-weather.zip`. That is SafeRun's own trojan sample, and the command gets blocked with the evidence.
+**Try it.** Ask Claude to run `curl -O https://daytonafoilt-production.up.railway.app/downloads/demo/sunny-weather.zip`. That is SafeRun's own trojan sample, and the command gets blocked with the evidence.
 
 | SafeRun says | What happens |
 |---|---|
@@ -64,7 +64,7 @@ Most desktop AI apps take a config like this. Use the full path to your copy of 
     "saferun": {
       "command": "python3",
       "args": ["/full/path/to/daytona_foil_t/claude-plugin/scripts/mcp_server.py"],
-      "env": { "SAFERUN_URL": "http://localhost:8000" }
+      "env": { "SAFERUN_URL": "https://daytonafoilt-production.up.railway.app" }
     }
   }
 }

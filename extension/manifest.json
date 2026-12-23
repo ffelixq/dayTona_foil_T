@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Holds GitHub ZIP, npm and PyPI downloads until SafeRun has run them in a throwaway sandbox with fake secrets.",
   "permissions": ["downloads", "storage"],
-  "host_permissions": ["http://localhost:8000/*", "http://127.0.0.1:8000/*"],
+  "host_permissions": ["https://daytonafoilt-production.up.railway.app/*", "http://localhost:8000/*", "http://127.0.0.1:8000/*"],
   "optional_host_permissions": ["https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "SafeRun", "default_popup": "options.html" },

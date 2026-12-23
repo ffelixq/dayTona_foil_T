@@ -17,7 +17,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-DEFAULT_SERVER = "http://localhost:8000"
+DEFAULT_SERVER = "https://daytonafoilt-production.up.railway.app"
 REMEMBER_S = 15 * 60   # reuse a finished check this long, so clone + install isn't tested twice
 POLL_S = 1.0
 STATES = {"malicious": "malicious", "suspicious": "suspicious", "safe": "clear"}

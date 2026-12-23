@@ -6,5 +6,5 @@ export const CHECKABLE = [
   /^https:\/\/files\.pythonhosted\.org\/packages\/.+\.(whl|tar\.gz|zip)$/,
   /^https?:\/\/[^/]+\/downloads\/demo\/[a-z0-9-]+\.zip$/,
 ];
-export const DEFAULT_SERVER = "http://localhost:8000";
+export const DEFAULT_SERVER = "https://daytonafoilt-production.up.railway.app";   // the public SafeRun; set http://localhost:8000 in settings for your own
 export const checkable = (url) => CHECKABLE.some((rule) => rule.test(url || ""));

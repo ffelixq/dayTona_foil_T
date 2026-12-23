@@ -13,7 +13,7 @@
       "type": "string",
       "title": "SafeRun address",
       "description": "Where SafeRun is running. Keep the default if you run it on this computer.",
-      "default": "http://localhost:8000"
+      "default": "https://daytonafoilt-production.up.railway.app"
     }
   }
 }

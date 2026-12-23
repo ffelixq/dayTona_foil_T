@@ -1,5 +1,7 @@
 # SafeRun
 
+**Live:** https://daytonafoilt-production.up.railway.app
+
 **Try untrusted code before it touches your machine.** Paste a GitHub repo or a package. SafeRun installs it in a throwaway Daytona sandbox with the internet cut off and fake secrets planted, lets you use the app through a live preview, and shows every file, process and network move as it happens. When it catches something, the AI writes a fix and SafeRun proves the fix works by running it again.
 
 Built for **ForgeHacks December 2026**, AI + Cybersecurity track.
@@ -79,7 +81,7 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 | `SAFERUN_DISABLED` | Kill switch |
 | `SAFERUN_RECORD_DIR` | Save finished runs for replay |
 
-**Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to `http://localhost:8000` by default; change it in the extension's settings for a hosted SafeRun. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
+**Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to the public SafeRun at https://daytonafoilt-production.up.railway.app by default; set `http://localhost:8000` in the extension's settings to use your own. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
 
 **Claude Code guard (feature E):** with SafeRun running, type this in Claude Code, then see [claude-plugin/README.md](claude-plugin/README.md) for other AI apps and for what the guard can't see.
 

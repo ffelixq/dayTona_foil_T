@@ -3,7 +3,7 @@
 It gives the AI two tools: check something, and look up a check that is still running. The AI chooses
 whether to use them, so this is advice, not a lock. The Claude Code guard (guard.py) is the lock.
 
-Run: python3 mcp_server.py      Set SAFERUN_URL if SafeRun isn't at http://localhost:8000.
+Run: python3 mcp_server.py      Set SAFERUN_URL to use another SafeRun (default: the public one).
 """
 from __future__ import annotations
 
