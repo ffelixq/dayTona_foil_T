@@ -1,0 +1,35 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face{font-family:Archivo;src:url(../web/fonts/archivo.woff2)}
+@font-face{font-family:JBM;src:url(../web/fonts/jetbrains-mono.woff2)}
+body{margin:0;background:#fff;font-family:Archivo,system-ui,sans-serif;color:#0a1e4a}
+.wrap{width:1600px;height:900px;position:relative;box-sizing:border-box;padding:48px 56px}
+h1{margin:0;font-size:40px} .sub{color:#4a5a7a;font-size:20px;margin:6px 0 0}
+.box{position:absolute;border:2.5px solid #0a1e4a;border-radius:14px;background:#fff;padding:16px 18px;box-sizing:border-box}
+.box h3{margin:0 0 8px;font-size:22px} .box p{margin:0;font-size:16px;line-height:1.45;color:#26375c}
+.lbl{font-family:JBM,ui-monospace,Menlo,monospace;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#1459c7;margin-bottom:6px}
+.blue{background:#eaf2fa}.red{border-color:#c8102e;background:#fdeef0}.green{border-color:#0e7a4b;background:#eef8f2}
+.zone{position:absolute;border:2px dashed #c8102e;border-radius:18px}
+.zl{position:absolute;font-family:JBM,ui-monospace,Menlo,monospace;font-size:14px;color:#c8102e;background:#fff;padding:0 8px}
+svg{position:absolute;left:0;top:0}
+</style></head><body><div class="wrap">
+<h1>SafeRun architecture</h1><p class="sub">Rules decide the verdict. AI only explains, plans and patches. Untrusted code only ever runs inside a throwaway Daytona sandbox.</p>
+<svg width="1600" height="900"><defs><marker id="a" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="#0a1e4a"/></marker></defs>
+<g stroke="#0a1e4a" stroke-width="2.5" fill="none" marker-end="url(#a)">
+<path d="M326,330 L404,330"/><path d="M326,470 L404,430"/><path d="M326,620 L404,520"/>
+<path d="M724,380 L842,380"/><path d="M842,470 L724,470"/>
+<path d="M564,600 L564,668"/><path d="M724,560 L842,700"/>
+<path d="M1262,330 L1342,330"/>
+</g>
+<g font-family="JBM,ui-monospace,Menlo,monospace" font-size="13" fill="#4a5a7a">
+<text x="738" y="368">run code</text><text x="738" y="492">events</text>
+<text x="574" y="640">AI calls</text><text x="1290" y="355">delete</text></g></svg>
+<div class="box blue" style="left:56px;top:262px;width:270px;height:128px"><div class="lbl">Way in 1</div><h3>Web page</h3><p>Paste a repo or package, test drive the live app, fix, compare</p></div>
+<div class="box blue" style="left:56px;top:404px;width:270px;height:128px"><div class="lbl">Way in 2</div><h3>Chrome extension</h3><p>Holds GitHub ZIP, npm and PyPI downloads until the verdict</p></div>
+<div class="box blue" style="left:56px;top:546px;width:270px;height:150px"><div class="lbl">Way in 3</div><h3>Claude Code guard</h3><p>Plugin and MCP connector: checks repos and skills before an AI assistant uses them</p></div>
+<div class="box" style="left:404px;top:270px;width:320px;height:330px"><div class="lbl">Railway · FastAPI</div><h3>SafeRun server</h3><p>Intake and validation<br>Pipeline: fetch → lock down → install → run → verdict<br>Rules engine + README promise check<br>Fix and prove · Release watch<br>Live feed over Server-Sent Events<br>Visitor and daily limits · Replay mode</p></div>
+<div class="box green" style="left:404px;top:668px;width:320px;height:178px"><div class="lbl">GroqCloud</div><h3>AI analyst</h3><p>gpt-oss-120b, falling back to gpt-oss-20b. Reads claims, plans setup, explains with cited evidence, writes patches.</p></div>
+<div class="zone" style="left:822px;top:236px;width:460px;height:610px"></div><div class="zl" style="left:846px;top:226px">THROWAWAY · NETWORK LOCKED · DELETED AFTER</div>
+<div class="box red" style="left:842px;top:262px;width:420px;height:300px"><div class="lbl">Daytona sandbox</div><h3>Untrusted code runs here</h3><p>Fake secrets planted: .env, SSH key, AWS keys, npm token, wallet<br>Firewall lock-down, verified before anything runs<br>strace on every file, process and connection<br>Traffic trap: fake DNS + HTTPS catcher<br>Auto click-through of web apps<br>Live preview link for the test drive</p></div>
+<div class="box red" style="left:842px;top:620px;width:420px;height:200px"><div class="lbl">Fix and prove · Release watch</div><h3>Fresh sandboxes</h3><p>The AI patch re-runs in a new sandbox with new bait. Release watch runs both versions side by side. Same lock-down and monitoring.</p></div>
+<div class="box" style="left:1342px;top:270px;width:210px;height:200px"><div class="lbl">Cleanup</div><h3>Verified delete</h3><p>Every sandbox is deleted and checked. A 30-minute time limit catches anything missed.</p></div>
+</div></body></html>

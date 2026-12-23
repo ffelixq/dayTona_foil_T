@@ -24,6 +24,8 @@ Every verdict also compares **what the README promises** with what the code did 
 
 ## How it works
 
+![SafeRun architecture](docs/architecture.png)
+
 ```mermaid
 flowchart LR
     U[You: paste a repo or package] --> API[SafeRun server<br/>FastAPI + live event stream]
