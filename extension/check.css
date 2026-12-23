@@ -1,0 +1,30 @@
+:root { --ink: #16181d; --dim: #5d6470; --line: #e3e5ea; --bg: #fafaf7; --red: #b3261e; --amber: #a15c00; --green: #1f7a45;
+  font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+main { max-width: 640px; margin: 48px auto; padding: 0 20px; }
+.mono, .kicker, .badge { font-family: ui-monospace, "JetBrains Mono", Menlo, monospace; }
+.kicker { text-transform: uppercase; letter-spacing: .08em; font-size: 12px; color: var(--dim); margin: 0; }
+h1 { font-size: 28px; margin: 6px 0 4px; overflow-wrap: anywhere; }
+h2 { font-size: 20px; margin: 10px 0 6px; }
+.dim { color: var(--dim); } .small { font-size: 14px; }
+#source { font-size: 13px; overflow-wrap: anywhere; }
+.status { display: flex; gap: 14px; align-items: flex-start; border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 16px; margin: 20px 0 12px; }
+.status p { margin: 0 0 2px; }
+.spinner { width: 20px; height: 20px; border: 3px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 1s linear infinite; flex: none; margin-top: 2px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.feed { list-style: none; padding: 0; margin: 0 0 16px; max-height: 220px; overflow: auto; font-size: 14px; }
+.feed li { padding: 6px 10px; border-left: 3px solid var(--line); margin-bottom: 4px; background: #fff; }
+.feed li.bait { border-color: var(--amber); }
+.feed li.leak { border-color: var(--red); background: #fdf1f0; }
+.verdict { border: 2px solid var(--line); border-radius: 10px; padding: 16px; background: #fff; margin-bottom: 12px; }
+.verdict.malicious { border-color: var(--red); } .verdict.suspicious { border-color: var(--amber); } .verdict.safe { border-color: var(--green); }
+.badge { display: inline-block; font-size: 13px; padding: 3px 10px; border-radius: 99px; background: var(--line); }
+.verdict.malicious .badge { background: var(--red); color: #fff; } .verdict.suspicious .badge { background: var(--amber); color: #fff; }
+.verdict.safe .badge { background: var(--green); color: #fff; }
+.verdict ul { padding-left: 20px; margin: 8px 0; }
+.error { color: var(--red); min-height: 1em; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+button { font: inherit; padding: 10px 16px; border-radius: 8px; border: 1px solid var(--ink); cursor: pointer; }
+button.primary { background: var(--ink); color: #fff; } button.ghost { background: transparent; color: var(--ink); }
+button.danger { border-color: var(--red); color: var(--red); }
+button:disabled { opacity: .45; cursor: default; }
+a { color: var(--ink); }
