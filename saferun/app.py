@@ -49,6 +49,7 @@ DEMO_NAME = re.compile(r"^demo:([a-z0-9-]{1,40})$")
 DEMO_DOWNLOAD = re.compile(r"^https?://([^/\s]+)/downloads/demo/([a-z0-9-]{1,40})\.zip$")
 KEEP_SCANS = 50
 HEARTBEAT_S = 15
+LEFT_ALONE_S = 90   # an interactive check nobody is watching wraps up by itself after this long
 
 
 def _flag(name: str) -> bool:
@@ -86,6 +87,8 @@ class Scan:
     before: dict | None = None  # for a fix: the report being fixed
     parent: str | None = None
     versions: list = field(default_factory=list)  # for a compare: [(label, Target), (label, Target)]
+    watchers: int = 0           # open event streams
+    left_alone: bool = False    # stopped because every page following it was closed
 
     async def emit(self, message: dict) -> None:
         message = {"seq": len(self.messages), "t": round(time.time() - self.created, 2), **message}
@@ -358,17 +361,20 @@ async def demo_download(name: str) -> Response:
 
 
 @app.get("/api/replays/{name}/events")
-async def replay_events(name: str, speed: float = 1.0) -> StreamingResponse:
+async def replay_events(name: str, request: Request, speed: float = 1.0, after: int = -1) -> StreamingResponse:
     data = _replays().get(name) if REPLAY_NAME.match(name) else None
     if not data:
         raise HTTPException(404, "No recording with that name.")
     speed = min(max(speed, 0.5), 20.0)
+    seen = _resume_from(request, after)
 
     async def stream():
         last = 0.0
         for message in data["messages"]:
             gap = max(0.0, float(message.get("t", last)) - last)
             last = float(message.get("t", last))
+            if message["seq"] <= seen:
+                continue   # a page that reconnected already has this one
             await asyncio.sleep(min(gap, 1.5) / speed)
             message = {**message, "replay": {"recorded": data.get("recorded"), "runner": data["runner"]}}
             yield f"id: {message['seq']}\ndata: {json.dumps(message, default=str)}\n\n"
@@ -603,15 +609,41 @@ async def get_scan(scan_id: str) -> JSONResponse:
     target = (f"demo:{scan.target.name}" if scan.target.kind == "local" else
               None if scan.target.kind == "bundle" else scan.target.url)
     return JSONResponse({"id": scan.id, "mode": scan.mode, "parent": scan.parent, "done": scan.done,
-                         "report": scan.report, "error": error, "target": target})
+                         "report": scan.report, "error": error, "target": target,
+                         "versions": [label for label, _ in scan.versions]})
+
+
+def _resume_from(request: Request, after: int) -> int:
+    """The last message a reconnecting page already has: ?after=N, or the browser's own header."""
+    header = request.headers.get("last-event-id", "")
+    return max(-1, after, int(header) if header.isdecimal() and len(header) < 10 else -1)
+
+
+def _stop_if_left(scan: Scan) -> None:
+    if not scan.watchers and not scan.done and not scan.stop.is_set():
+        scan.left_alone = True
+        scan.stop.set()
 
 
 @app.get("/api/scans/{scan_id}/events")
-async def scan_events(scan_id: str, request: Request) -> StreamingResponse:
+async def scan_events(scan_id: str, request: Request, after: int = -1) -> StreamingResponse:
     scan = _get(scan_id)
-    start = int(request.headers.get("last-event-id", "-1")) + 1
+    start = _resume_from(request, after) + 1
 
     async def stream():
+        scan.watchers += 1
+        if scan.left_alone:   # they came back in time, so let them carry on
+            scan.left_alone = False
+            scan.stop.clear()
+        try:
+            async for chunk in messages():
+                yield chunk
+        finally:
+            scan.watchers -= 1
+            if not scan.watchers and scan.interactive and scan.mode == "scan" and not scan.done:
+                asyncio.get_running_loop().call_later(LEFT_ALONE_S, _stop_if_left, scan)
+
+    async def messages():
         sent = start
         while True:
             async with scan.changed:
@@ -640,6 +672,9 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Frame-Options", "DENY")
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        # Ask before reusing a saved copy, so a new page never runs with an old script after a deploy.
+        response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
 

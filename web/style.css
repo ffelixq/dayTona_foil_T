@@ -85,6 +85,10 @@ figcaption { margin-top: 22px; font-size: 0.95rem; color: var(--soft); max-width
 .replay:hover { background: none; color: var(--blue); }
 .replay span { font-weight: 450; font-size: 0.9rem; color: var(--soft); }
 
+.resume { margin-top: 14px; }
+.resume button { padding: 6px 0; margin-left: 8px; border: 0; background: none; color: var(--blue); text-decoration: underline; text-underline-offset: 4px; }
+.site-status { margin: 4px 0 20px; padding: 12px 16px; border-radius: 6px; background: var(--orange-bg); color: var(--ink); font-weight: 600; }
+
 /* ---- Running a check */
 .replay-banner { background: var(--ink); color: #fff; font-weight: 550; padding: 10px 16px; border-radius: 6px; margin: 4px 0 20px; }
 .run-title { font-size: clamp(1.6rem, 3vw, 2.4rem); font-weight: 800; margin: 8px 0 18px; }
@@ -166,6 +170,15 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 .ev-link { font-size: 0.9rem; padding: 3px 5px; border: 0; background: none; color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
 .ev-link:hover { background: var(--blue-bg); }
 
+/* A check that ended without a verdict: neutral, never green */
+.slab .stopped-note { margin: 14px 0 22px; font-weight: 600; }
+#stopped h2, #cmp-stopped h2 { max-width: 34ch; font-size: clamp(1.35rem, 2.2vw, 1.9rem); overflow-wrap: anywhere; }
+#stopped .stamp, #cmp-stopped .stamp { margin-bottom: 18px; }
+.stopped-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.hint button { padding: 2px 4px; border: 0; background: none; color: var(--blue); font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.hint a { color: var(--blue); font-weight: 650; text-underline-offset: 3px; }
+.pill.unknown { color: var(--soft); }
+
 /* ---- Fix and prove */
 .fixbox { margin: 44px calc(var(--gutter) * -1) 0; padding: 32px var(--gutter); background: var(--ice); }
 .fix-head { display: flex; justify-content: space-between; align-items: center; gap: 24px 48px; }
@@ -217,3 +230,4 @@ footer { padding: 28px var(--gutter) 40px; font-size: 0.9rem; color: var(--soft)
   .promise td::before { content: attr(data-label); font-size: 0.875rem; font-weight: 500; color: var(--soft); }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+.error button { display: block; margin-top: 12px; }

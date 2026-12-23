@@ -20,13 +20,42 @@ const plain = (says) => (says || "").replace(/^[^\p{L}\p{N}"'~.\/<]+/u, "");
 const day = (iso) => { const d = new Date(`${iso}T00:00`); return isNaN(d) ? iso : d.toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" }); };
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 let current = null, source = null, count = 0, config = null, fixSource = null;
-let replays = [], replaying = null;
+let replays = [], replaying = null, cmpSource = null, fixProved = false, cmpFailed = "";
+
+// One line at the top of the page for trouble with the site itself, as opposed to one check.
+function siteStatus(text) { $("site-status").textContent = text || ""; $("site-status").hidden = !text; }
+
+const OFFLINE = "You're offline. Check your internet connection. This page picks up again by itself when it's back.";
+const WAKING = "SafeRun is waking up or restarting. This usually takes less than a minute, and this page carries on by itself.";
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+// GET some JSON. null means no usable answer: offline, asleep, restarting, or the host's own error page.
+async function getJson(path, ms = 15000) {
+  const stop = new AbortController(); const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const res = await fetch(path, { signal: stop.signal });
+    const body = await res.json();
+    return { status: res.status, ok: res.ok, body };
+  } catch { return null; } finally { clearTimeout(timer); }
+}
 
 async function loadConfig() {
-  const cfg = await fetch("/api/config").then((r) => r.json()).catch(() => null);
-  if (!cfg) return;
+  let cfg = null;
+  for (let tries = 0; !cfg; tries++) {
+    const slow = setTimeout(() => siteStatus(navigator.onLine === false ? OFFLINE : WAKING), 4000);
+    const res = await getJson("/api/config");
+    clearTimeout(slow);
+    if (res && res.ok && Array.isArray(res.body.demos)) cfg = res.body;
+    else {
+      siteStatus(navigator.onLine === false ? OFFLINE : tries < 20 ? WAKING
+        : "SafeRun still isn't answering. It may be down for now. Leave this page open to keep trying, or come back later.");
+      await wait(tries < 20 ? 3000 : 15000);
+    }
+  }
+  siteStatus("");
   config = cfg;
-  if (cfg.replays) loadReplays();
+  if (cfg.replays) loadReplays(); else gotReplays([]);
+  if (cfg.disabled) siteStatus("SafeRun is paused right now, so new checks can't start. You can still watch a recorded run.");
   $("mode").textContent = cfg.disabled ? "Paused" : cfg.live ? "Live sandboxes" : cfg.local_demos ? "Local demo mode" : "Live checks off";
   const box = $("demos");
   if (cfg.demos.length && (cfg.live || cfg.local_demos)) {
@@ -43,7 +72,8 @@ async function loadConfig() {
       box.append(a);
     }
     for (const name of cfg.demos) {
-      const vs = await fetch(`/api/demos/${name}/versions`).then((r) => r.json()).catch(() => ({ versions: [] }));
+      const res = await getJson(`/api/demos/${name}/versions`);
+      const vs = res && res.ok ? res.body : { versions: [] };
       if (vs.versions.length < 2) continue;
       const [oldV, newV] = vs.versions.slice(-2);
       const b = el("button", null, `${DEMO_HINTS[name] || name} ${oldV} and ${newV}`); b.type = "button";
@@ -53,53 +83,74 @@ async function loadConfig() {
   }
 }
 
-// Ask the server, and turn every way that can fail into a sentence a person can act on.
-async function ask(path, payload) {
-  let res;
-  try {
-    res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload) });
-  } catch {
-    throw new Error(navigator.onLine === false
-      ? "You seem to be offline. Check your internet connection, then try again."
-      : "Couldn't reach SafeRun. Check your internet connection, then try again in a moment.");
+// Ask the server to start something, and turn every way that can fail into a sentence a person can
+// act on. While the site is waking up it keeps trying for a minute; `say` shows what it's waiting for.
+async function ask(path, payload, say = () => {}) {
+  const until = Date.now() + 60000;
+  for (;;) {
+    const stop = new AbortController();
+    const slow = setTimeout(() => say("Still waiting for SafeRun to answer. It may be waking up."), 5000);
+    const timer = setTimeout(() => stop.abort(), 60000);
+    let res, body = null;
+    try {
+      res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: stop.signal });
+      body = await res.json().catch(() => null);
+    } catch {
+      throw new Error(stop.signal.aborted ? "SafeRun didn't answer within a minute. Reload the page and try again."
+        : navigator.onLine === false ? "You're offline, so nothing was started. Check your internet connection, then try again."
+          : "Couldn't reach SafeRun, so nothing was started. Check your internet connection, then try again in a moment.");
+    } finally { clearTimeout(slow); clearTimeout(timer); }
+    if (res.ok && body) return body;
+    if (body && typeof body.detail === "string") throw Object.assign(new Error(body.detail), { status: res.status });
+    if ([502, 503, 504].includes(res.status)) {
+      if (Date.now() > until) throw new Error("SafeRun isn't answering right now, so nothing was started. Try again in a few minutes.");
+      say("SafeRun is waking up or restarting. Your check starts by itself when it's ready.");
+      await wait(3000);
+      continue;
+    }
+    if (res.status === 422) throw new Error("SafeRun couldn't read that. Paste a GitHub link, or a package such as npm:left-pad or pip:requests.");
+    throw new Error(`SafeRun couldn't start this (error ${res.status}). Try again in a minute.`);
   }
-  let body = {};
-  try { body = await res.json(); } catch { /* not JSON: the host's own error page */ }
-  if (res.ok) return body;
-  const detail = typeof body.detail === "string" ? body.detail : "";
-  if (detail) throw new Error(detail);
-  if (res.status === 502 || res.status === 503 || res.status === 504)
-    throw new Error("SafeRun is waking up or restarting. Wait about 30 seconds, then try again.");
-  if (res.status === 422) throw new Error("Paste a GitHub link, or a package such as npm:left-pad or pip:requests.");
-  throw new Error(`SafeRun couldn't start the check (error ${res.status}). Try again in a minute.`);
 }
 
+// The last check started in this browser, so closing the tab or going back doesn't lose it.
+function remember(last) { try { localStorage.setItem("saferun-last", JSON.stringify(last)); } catch { /* private mode */ } }
+function recall() { try { return JSON.parse(localStorage.getItem("saferun-last")) || {}; } catch { return {}; } }
+const nameOf = (target) => (target || "").replace(/^demo:/, "").replace(/^https?:\/\/(www\.)?github\.com\//, "");
+
+let starting = false;
 async function start(e) {
   if (e) e.preventDefault();
-  replaying = null;
-  $("start-error").textContent = "";
-  $("go").disabled = true;
-  const target = $("target").value;
+  if (starting) return;   // a double click must not start (and use up) two checks
+  const target = $("target").value.trim();
+  const again = $("intro").hidden;   // started from "Run it again", where the form can't be seen
+  const say = (text) => { if (!again) $("start-error").textContent = text; else if ($("stopped").hidden) siteStatus(text); else $("stopped-why").textContent = text; };
+  say(again ? "Starting it again…" : "");
+  if (!target) { say("Paste a GitHub link, or a package such as npm:left-pad or pip:requests."); return; }
+  starting = true; $("go").disabled = $("stopped-again").disabled = true;
+  const from = location.href;
   try {
-    const body = await ask("/api/scans", { target });
+    const body = await ask("/api/scans", { target }, say);
+    replaying = null;
+    remember({ id: body.id, target, mode: "scan" });
+    if (location.href !== from) return resume();   // they moved on while it was starting
     begin(body.id, null, target);
   } catch (err) {
-    $("start-error").textContent = err.message;
-    // "Run it again" lives under a stopped check, where the form's own message can't be seen.
-    if ($("intro").hidden) stopped(`${err.message} `, true);
+    if (location.href === from) say(err.message);
   } finally {
-    $("go").disabled = false;
+    starting = false; $("go").disabled = $("stopped-again").disabled = false;
   }
 }
 
 function reset() {
   if (source) source.close();
-  count = 0; gotVerdict = false; failed = "";
+  if (fixSource) fixSource.close();
+  count = 0; gotVerdict = false; failed = ""; siteStatus(""); $("stopped").hidden = true; $("start-error").textContent = "";
   belt($("stages"), STAGES); decoys(); $("events").replaceChildren(el("li", "empty", "Waiting for the first thing it does…"));
   $("feed-count").textContent = "0 events";
   $("work").classList.add("running");
-  $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
+  setFrame(null); $("frame-empty").hidden = false;
   $("frame-empty").textContent = "The live app appears here once it starts. Command-line tools are run for you instead.";
   $("preview-label").textContent = "Waiting to start";
   $("finish").hidden = true; $("result").hidden = true; $("cleanup").textContent = "";
@@ -110,71 +161,199 @@ function reset() {
 let gotVerdict = false, failed = "";
 let currentTarget = null;
 
-// The server forgot this check, almost always because the site restarted (a new deploy). Say so
-// plainly and offer to start it again; never leave the page looking busy.
-const looking = new Set();
-async function checkLost(id, onLost, tries = 12) {
-  if (!id || replaying || looking.has(id)) return false;
-  looking.add(id);
-  const res = await fetch(`/api/scans/${id}`).catch(() => null);
-  looking.delete(id);
-  if (res && res.status === 404) { onLost(); return true; }
-  // No answer at all: the site may be restarting or the internet dropped, so look again shortly.
-  if (!res && tries > 0) setTimeout(() => checkLost(id, onLost, tries - 1), 5000);
-  return false;
+// Follow a check's live feed until it ends, whatever happens to the connection. A plain
+// EventSource gives up for good on an error page (a 502 while the site restarts) and can't tell a
+// dead connection from a quiet one, so this reopens it itself and asks only for what's missing.
+const feeds = new Set();
+function follow(url, id, { message, lost, link }) {
+  let es = null, last = -1, over = false, tries = 0, timer = null, quiet = null, heard = Date.now();
+  const alive = () => { heard = Date.now(); clearTimeout(quiet); quiet = setTimeout(open, 45000); };
+  const feed = {
+    close() { over = true; clearTimeout(timer); clearTimeout(quiet); if (es) es.close(); feeds.delete(feed); },
+    wake(force) { if (force || Date.now() - heard > 20000) open(); },
+    offline() { link(false); },
+  };
+  function open() {
+    if (over) return;
+    clearTimeout(timer); if (es) es.close();
+    es = new EventSource(`${url}${url.includes("?") ? "&" : "?"}after=${last}`);
+    alive();
+    es.onopen = () => { tries = 0; alive(); link(true); };
+    es.onmessage = (m) => {
+      alive();
+      let msg; try { msg = JSON.parse(m.data); } catch { return; }
+      if (typeof msg.seq === "number") { if (msg.seq <= last) return; last = msg.seq; }
+      message(msg);
+    };
+    es.onerror = async () => {
+      es.close(); clearTimeout(quiet);
+      if (over) return;
+      link(false);
+      // Only SafeRun's own "I don't know that check" is final. Anything else is worth another try.
+      const res = id ? await getJson(`/api/scans/${id}`) : null;
+      if (over) return;
+      if (res && res.status === 404 && res.body.detail) { feed.close(); link(true); lost(); return; }
+      clearTimeout(timer); timer = setTimeout(open, Math.min(1000 * 2 ** tries++, 15000));
+    };
+  }
+  feeds.add(feed); open();
+  return feed;
 }
+window.addEventListener("online", () => { siteStatus(""); feeds.forEach((f) => f.wake(true)); });
+window.addEventListener("offline", () => { if (feeds.size) feeds.forEach((f) => f.offline()); else siteStatus(OFFLINE); });
+window.addEventListener("pageshow", (e) => { if (e.persisted) feeds.forEach((f) => f.wake(true)); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) feeds.forEach((f) => f.wake()); });
 
-// Shown while the live feed is cut off; the browser keeps reconnecting by itself.
-function connection(ok) {
-  let note = $("stages").querySelector(".conn-note");
-  if (ok) { if (note) note.remove(); return; }
-  if (!note) { note = el("p", "stage-note conn-note"); $("stages").append(note); }
-  note.textContent = navigator.onLine === false
-    ? "You're offline. The check keeps running in the sandbox; this page catches up when your internet is back."
-    : "Lost the connection to SafeRun. Reconnecting… The check keeps running in the sandbox meanwhile.";
+// Shown at the top while the live feed is cut off.
+let connTimer = null;
+function connection(ok, recorded) {
+  clearTimeout(connTimer); connTimer = null;
+  if (ok) { siteStatus(""); return; }
+  const offline = navigator.onLine === false;
+  const say = () => siteStatus(recorded ? "Lost the connection. The recording carries on when it's back."
+    : offline ? "You're offline. The check keeps running in the sandbox, and this page catches up when your internet is back."
+      : "Lost the connection to SafeRun. Reconnecting… The check may still be running, and nothing is decided yet.");
+  if (offline) say(); else connTimer = setTimeout(say, 1500);   // a blip that heals at once isn't worth a warning
 }
 
 // A check that ended without a verdict: say why, never imply it was safe, and offer to run it again.
-function stopped(text, keepFrame) {
+function stopped(text) {
   if (source) source.close();
   connection(true);
   $("finish").hidden = true; $("work").classList.remove("running");
-  if (!keepFrame) {
-    $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
-    $("frame-empty").textContent = "There is no verdict for this check. Nothing was decided about this code.";
-    $("preview-label").textContent = "Stopped";
-  }
-  const note = $("stages").querySelector(".stage-note");
-  note.textContent = text;
-  if (currentTarget && !currentTarget.startsWith("compare:")) {
-    const again = el("button", "ghost", "Run it again"); again.type = "button";
-    again.onclick = () => { $("target").value = currentTarget; start(); };
-    note.append(again);
-  }
+  setFrame(null); $("frame-empty").hidden = false;
+  $("frame-empty").textContent = "The check stopped, so the app is gone.";
+  $("preview-label").textContent = "Stopped";
+  if (!count) $("events").replaceChildren(el("li", "empty", "Nothing was seen before the check stopped."));
+  const running = $("stages").querySelector(".stage.running");
+  if (running) running.className = "stage failed";
+  $("stages").querySelector(".stage-note").textContent = "Stopped before a verdict.";
+  settleTray(true);
+  $("stopped-why").textContent = text.trim();
+  $("stopped-again").hidden = !currentTarget;
+  $("stopped").hidden = false;
+  show($("run-title"));
 }
+$("stopped-again").onclick = () => { $("target").value = currentTarget; start(); };
+$("stopped-other").onclick = () => goHome();
 
-function showLost() {
-  stopped("This check was lost because SafeRun restarted, so there is no verdict. ");
-  $("frame-empty").textContent = "This check was lost because SafeRun restarted. Nothing was decided about this code.";
-  $("preview-label").textContent = "Lost";
-}
+const showLost = () => stopped("SafeRun lost this check. That happens when the site restarts, or when the check is old.");
 
 function begin(id, url, target) {
-  current = id; currentTarget = target || null;
+  const last = recall();
+  current = id; currentTarget = target || (id && last.id === id && last.target) || null;
   reset();
-  // Keep the check in the address, so a refresh (or a closed and reopened tab) picks it up again.
-  if (!url) history.replaceState(null, "", `?scan=${id}`);
-  $("run-title").textContent = target ? `Checking ${target.replace(/^demo:/, "")}` : "Checking";
+  if (cmpSource) cmpSource.close();
+  // Keep the check in the address, so refresh, back, forward and a reopened tab all find it again.
+  setAddress(url ? `?replay=${replaying.name}` : `?scan=${id}`);
+  $("run-title").textContent = currentTarget ? `Checking ${nameOf(currentTarget)}` : "Checking";
   $("run-title").hidden = false; $("compare").hidden = true;
   $("intro").hidden = true; $("stages").hidden = false; $("work").hidden = false;
   $("replay-banner").hidden = !replaying;
   if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
-  source = new EventSource(url || `/api/scans/${id}/events`);
-  source.onmessage = (m) => handle(JSON.parse(m.data));
-  // EventSource reconnects and resumes by itself; only a check the server no longer knows is final.
-  source.onerror = () => { connection(false); checkLost(id, showLost); };
-  source.onopen = () => connection(true);
+  source = follow(url || `/api/scans/${id}/events`, id, { message: handle, lost: showLost, link: (ok) => connection(ok, !!url) });
+  window.scrollTo(0, 0);
 }
+
+// ---- The address bar: /?scan=, /?compare= and /?replay= each reopen what they name
+function setAddress(query) {
+  const now = new URLSearchParams(location.search), next = new URLSearchParams(query);
+  for (const key of ["scan", "compare", "replay"]) if (next.get(key) && next.get(key) === now.get(key)) return;
+  history.pushState(null, "", query || location.pathname);
+}
+
+function showHome() {
+  if (source) source.close();
+  if (cmpSource) cmpSource.close();
+  if (fixSource) fixSource.close();
+  current = null; replaying = null; pendingFix = null;
+  reset(); connection(true);
+  $("work").classList.remove("running");
+  for (const id of ["replay-banner", "run-title", "stages", "work", "compare", "stopped"]) $(id).hidden = true;
+  $("intro").hidden = false;
+  resume();
+}
+
+function goHome() {
+  if (location.search) history.pushState(null, "", location.pathname);
+  showHome(); window.scrollTo(0, 0);
+}
+
+// On the first page, offer the way back to the last check.
+async function resume() {
+  const last = recall();
+  $("resume").hidden = true;
+  if (!last.id) return;
+  const res = await getJson(`/api/scans/${last.id}`);
+  if (!res || $("intro").hidden) return;
+  if (!res.ok) { if (res.status === 404) remember({}); return; }
+  const open = el("button", null, res.body.done ? "See the result" : "Go back to it"); open.type = "button";
+  open.onclick = () => { history.pushState(null, "", last.mode === "compare" ? `?compare=${last.id}` : `?scan=${last.id}`); route(); };
+  $("resume").replaceChildren(`Your last ${last.mode === "compare" ? "comparison" : "check"}, ${nameOf(last.target)}, ${res.body.done ? "has finished." : "is still running."}`, open);
+  $("resume").hidden = false;
+}
+
+let pendingFix = null, routing = 0;
+async function route() {
+  const turn = ++routing, query = new URLSearchParams(location.search);
+  const scan = query.get("scan"), cmp = query.get("compare"), replay = query.get("replay"), id = scan || cmp;
+  if (!id && !replay) return showHome();
+  if (replay) {
+    showHome();
+    const list = await replaysReady;
+    if (turn !== routing) return;
+    const found = list.find((r) => r.name === replay && r.mode !== "fix");
+    if (found) return playReplay(found);
+    history.replaceState(null, "", location.pathname);
+    $("start-error").textContent = "That recording isn't here any more. Pick one from the list below, or run a check.";
+    return;
+  }
+  if (!/^[0-9a-f]{12}$/.test(id)) {
+    history.replaceState(null, "", location.pathname);
+    showHome();
+    $("start-error").textContent = "That link doesn't point to a SafeRun check. It may have been cut off when it was copied. Start a new check here.";
+    return;
+  }
+  replaying = null;
+  const last = recall();
+  if (scan) {
+    pendingFix = /^[0-9a-f]{12}$/.test(query.get("fix") || "") ? query.get("fix") : null;
+    begin(id);
+    const known = await getJson(`/api/scans/${id}`);
+    if (turn !== routing || current !== id || !known || !known.ok) return;
+    if (known.body.mode === "compare") { history.replaceState(null, "", `?compare=${id}`); return route(); }
+    if (known.body.mode === "fix" && known.body.parent) { history.replaceState(null, "", `?scan=${known.body.parent}&fix=${id}`); return route(); }
+    if (known.body.target && !currentTarget) {
+      currentTarget = known.body.target;
+      if (!gotVerdict) $("run-title").textContent = `Checking ${nameOf(currentTarget)}`;
+      $("stopped-again").hidden = false;
+    }
+    return;
+  }
+  // A comparison needs its versions before it can be drawn, so wait until the site answers.
+  showHome(); $("intro").hidden = true;
+  let known;
+  for (;;) {
+    siteStatus("Opening your comparison…");
+    known = await getJson(`/api/scans/${id}`);
+    if (turn !== routing) return;
+    if (known && (known.ok || (known.status === 404 && known.body.detail))) break;
+    siteStatus(navigator.onLine === false ? OFFLINE : WAKING);
+    await wait(3000);
+    if (turn !== routing) return;
+  }
+  siteStatus("");
+  const mine = last.id === id ? last : null;
+  if (known.ok) {
+    beginCompare(id, { target: known.body.target || (mine && mine.target) || "", old: known.body.versions[0], new: known.body.versions[1] });
+  } else {
+    $("compare").hidden = false; $("cmp-title").textContent = "Compare two versions";
+    cmpBody = mine ? { target: mine.target, old: mine.old, new: mine.new } : null;
+    document.querySelector(".cmp-grid").hidden = true;
+    cmpStopped(LOST_CMP);
+  }
+}
+window.addEventListener("popstate", route);
 
 function handle(msg) {
   if (msg.type === "stage") return stage(msg);
@@ -187,14 +366,24 @@ function handle(msg) {
     $("preview-label").textContent = "Tested automatically";
     return;
   }
-  if (msg.type === "verdict") { gotVerdict = true; return verdict(msg.report); }
-  if (msg.type === "cleanup") { $("cleanup").textContent = `Sandbox ${msg.status === "deleted" ? "deleted" : "cleanup: " + msg.status}`; return; }
-  if (msg.type === "error") { failed = msg.message; stage({ stage: "verdict", state: "failed", note: msg.message }); return; }
+  if (msg.type === "verdict") {
+    try { verdict(msg.report); gotVerdict = true; } catch (err) {
+      console.error(err); $("result").hidden = true;
+      failed = "The check finished, but this page couldn't show the result. Reload the page to see it.";
+    }
+    if (gotVerdict && pendingFix) { const id = pendingFix; pendingFix = null; followFix(id); }
+    return;
+  }
+  if (msg.type === "cleanup") { $("cleanup").textContent = cleaned(msg.status, "Sandbox"); return; }
+  if (msg.type === "error") { failed = msg.message; return; }
   if (msg.type === "end") {
     source.close(); connection(true); $("work").classList.remove("running"); $("finish").hidden = true;
-    if (!gotVerdict && !replaying) stopped(`${failed || "The check ended without a verdict."} `);
+    if (!gotVerdict) stopped(failed || "The check ended without a verdict. That's a problem on SafeRun's side, not something you did.");
   }
 }
+
+const cleaned = (status, what) => status === "deleted" ? `${what} deleted`
+  : `${what} couldn't be deleted straight away. It deletes itself within 30 minutes.`;
 
 // Progress belt: every step is shown from the start and fills in as it happens.
 function belt(host, names) {
@@ -226,6 +415,7 @@ function step(host, { stage: name, state, note }) {
 function stage(msg) {
   step($("stages"), msg);
   if (msg.stage === "lockdown" && msg.state === "done") plant();
+  if (msg.stage === "verdict" || /^Clicking/.test(msg.note || "")) $("finish").hidden = true;   // wrapping up
 }
 
 // Tray of fake secrets: each one shows whether the code opened it or tried to send it.
@@ -263,6 +453,15 @@ function touch(key, state) {
   tally();
 }
 
+// The check is over without a full look: don't leave "Untouched" reading like an all-clear.
+function settleTray(unfinished) {
+  if (!unfinished) return;
+  const never = $("decoys").classList.contains("unplanted");
+  for (const li of $("decoys").children) if (!li.className) li.querySelector("small").textContent = never ? "Never planted" : "Not touched so far";
+  if (never) $("tray-count").textContent = "The check stopped before they were planted";
+  else if (!$("decoys").querySelector(".sent, .opened")) $("tray-count").textContent = "None touched before the check stopped, which doesn't mean it's safe";
+}
+
 function tally() {
   const all = $("decoys").children.length, sent = $("decoys").querySelectorAll(".sent").length;
   const hit = $("decoys").querySelectorAll(".sent, .opened").length;
@@ -291,29 +490,45 @@ function preview({ url }) {
     $("preview-label").textContent = "Recorded run";
     return;
   }
-  const frame = $("frame");
-  frame.src = url; frame.hidden = false; $("frame-empty").hidden = true;
-  $("preview-label").textContent = config && config.live
-    ? "Live in the sandbox. Daytona may show a warning page first: press Continue there. " : "Live in the local demo sandbox. ";
-  if (/^https?:\/\//.test(url)) {
+  const frame = setFrame(url), label = $("preview-label");
+  $("frame-empty").hidden = true;
+  const link = (text) => { const a = el("a", null, text); a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; };
+  const reload = el("button", null, "Reload it"); reload.type = "button"; reload.onclick = () => preview({ url });
+  const tell = (text) => {
+    label.replaceChildren(`${text} `);
     // Some browsers block a preview inside a page; it still works in its own tab.
-    const open = el("a", null, "Blank? Open it in a new tab"); open.href = url; open.target = "_blank"; open.rel = "noopener noreferrer";
-    $("preview-label").append(open);
-  }
+    if (/^https?:\/\//.test(url)) label.append(reload, " or ", link("open it in a new tab"));
+  };
+  tell(`Live in the sandbox for up to 5 minutes.${config && config.live ? " If Daytona shows a warning page, press Continue there." : ""} Blank or showing an error?`);
+  slowFrame = setTimeout(() => { if (!frame.hidden) tell("The app hasn't appeared yet. The check is still watching it. If it stays blank, press \"I'm done\" for the verdict. You can also:"); }, 20000);
+  frame.onload = () => clearTimeout(slowFrame);
   $("finish").hidden = false;
 }
+let slowFrame = null;
 
+// A new frame each time: changing the address of an old one adds a step to the browser's history,
+// which breaks the back and forward buttons.
+function setFrame(url) {
+  clearTimeout(slowFrame);
+  const old = $("frame"), frame = old.cloneNode(false);
+  frame.removeAttribute("src"); frame.hidden = !url;
+  if (url) frame.src = url;
+  old.replaceWith(frame);
+  return frame;
+}
+
+const LOOKED = ["malicious", "suspicious", "safe"];
 function verdict(r) {
   $("finish").hidden = true;
   $("work").classList.remove("running");
   const name = r.target && r.target.name;
   if (name) $("run-title").textContent = `Checked ${name}${r.target.version ? " " + r.target.version : ""}`;
   $("stages").querySelector(".stage-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
-  $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
+  setFrame(null); $("frame-empty").hidden = false;
   $("frame-empty").textContent = replaying ? "End of the recorded run." : "The sandbox is being deleted. The app is gone.";
   $("preview-label").textContent = "Stopped";
   const v = $("verdict"); v.className = `slab ${r.status}`;
-  $("badge").textContent = LABEL[r.status] || r.status;
+  $("badge").textContent = LABEL[r.status] || "Incomplete";
   const x = r.explanation || {};
   $("headline").textContent = x.headline || "";
   $("summary").textContent = x.summary || "";
@@ -326,12 +541,12 @@ function verdict(r) {
     for (const [label, text] of [["Area", row.aspect], ["Promised", row.promised], ["We saw", row.observed]]) {
       const cell = el("td"); cell.dataset.label = label; cell.append(el("span", null, text)); tr.append(cell);
     }
-    const td = el("td"); td.dataset.label = "Match"; td.append(el("span", `pill ${row.match ? "yes" : "no"}`, row.match ? "✓ Yes" : "✕ No")); tr.append(td);
+    const td = el("td"); td.dataset.label = "Match"; td.append(row.match && !LOOKED.includes(r.status) ? el("span", "pill unknown", "Not known") : el("span", `pill ${row.match ? "yes" : "no"}`, row.match ? "✓ Yes" : "✕ No")); tr.append(td);
     tbody.append(tr);
   }
   $("claims").textContent = r.promise && r.promise.summary ? `Its description, summarised: ${r.promise.summary}` : "";
   const list = $("findings"); list.replaceChildren();
-  if (!(r.findings || []).length) list.append(el("li", "dim", "Nothing worth flagging."));
+  if (!(r.findings || []).length) list.append(el("li", "dim", r.status === "safe" ? "Nothing worth flagging." : "SafeRun didn't see enough to judge it."));
   for (const f of r.findings || []) {
     const li = el("li"); li.append(el("span", `sev ${f.severity}`, f.severity));
     const text = el("span", null, f.title + " ");
@@ -355,6 +570,7 @@ function verdict(r) {
   }
   for (const b of r.bait || []) if (!$("decoys").querySelector(`[data-key="${b.key}"]`)) $("decoys").append(decoy(b.key, upper(b.label), b.path, "Untouched"));
   if ((r.bait || []).length) { plant(); tally(); }
+  settleTray(!LOOKED.includes(r.status));
   for (const n of r.notes || []) list.append(el("li", "dim", n));
   const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
   $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && ((config && config.ai && !replaying) || fixReplay));
@@ -372,11 +588,14 @@ function jump(id) {
 
 $("start").addEventListener("submit", start);
 $("finish").onclick = async () => {
+  if ($("finish").disabled) return;
+  const id = current;
   $("finish").disabled = true;
-  const res = await fetch(`/api/scans/${current}/finish`, { method: "POST" }).catch(() => null);
+  const res = await fetch(`/api/scans/${id}/finish`, { method: "POST" }).catch(() => null);
   $("finish").disabled = false;
+  if (current !== id || gotVerdict || !$("stopped").hidden) return;   // it ended, or they left, meanwhile
   const note = $("stages").querySelector(".stage-note");
-  if (res && res.status === 404) return showLost();
+  if (res && res.status === 404 && await res.json().then((b) => b.detail, () => null)) return showLost();
   if (!res || !res.ok) {
     note.textContent = "Couldn't reach SafeRun to stop the check. Check your internet connection and press it again. " +
       "If you can't, the check finishes by itself within 5 minutes.";
@@ -385,44 +604,48 @@ $("finish").onclick = async () => {
   $("finish").hidden = true;
   note.textContent = "Wrapping up: clicking through it once more, then writing the verdict…";
 };
-$("again").onclick = () => { history.replaceState(null, "", location.pathname); replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("run-title").hidden = true; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
-loadConfig();
-// Follow a check that was started elsewhere, such as by the browser extension.
-const followId = new URLSearchParams(location.search).get("scan");
-if (followId && /^[0-9a-f]{12}$/.test(followId)) {
-  begin(followId);
-  fetch(`/api/scans/${followId}`).then((r) => (r.ok ? r.json() : null)).then((b) => {
-    if (b && b.target && current === followId) {
-      currentTarget = b.target;
-      if (!gotVerdict) $("run-title").textContent = `Checking ${b.target.replace(/^demo:/, "")}`;
-    }
-  }).catch(() => {});
-}
+$("again").onclick = () => goHome();
 
 // ---- Feature B: fix and prove
 $("fix").onclick = async () => {
   $("fix").disabled = true; $("fix-error").textContent = "";
+  belt($("fix-stages"), STAGE_NAMES_FIX); $("diffs").replaceChildren(); $("proof").hidden = true;
   const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
   if (fixReplay) {
     $("fix-live").hidden = false;
     if (fixSource) fixSource.close();
-    fixSource = new EventSource(`/api/replays/${fixReplay.name}/events`);
-    fixSource.onmessage = (m) => fixHandle(JSON.parse(m.data));
+    fixProved = false;
+    fixSource = follow(`/api/replays/${fixReplay.name}/events`, null, { message: fixHandle, lost() {}, link: (ok) => connection(ok, true) });
     return;
   }
-  let body;
-  try { body = await ask(`/api/scans/${current}/fix`, {}); }
-  catch (err) { $("fix-error").textContent = err.message; $("fix").disabled = false; return; }
-  fixProved = false;
+  let body; const parent = current;
+  try { body = await ask(`/api/scans/${parent}/fix`, {}, (text) => { $("fix-error").textContent = text; }); }
+  catch (err) {
+    if (current !== parent) return;
+    $("fix").disabled = false;
+    if (err.status === 404) fixLost(); else $("fix-error").textContent = err.message;
+    return;
+  }
+  if (current !== parent) return;
+  history.replaceState(null, "", `?scan=${parent}&fix=${body.id}`);
+  followFix(body.id);
+};
+
+// A restart loses the check the fix belongs to as well, so it has to run again first.
+function fixLost() {
+  const again = el("button", "ghost", "Run the check again"); again.type = "button"; again.hidden = !currentTarget;
+  again.onclick = () => { $("target").value = currentTarget; start(); };
+  $("fix-error").replaceChildren(el("span", null, "SafeRun restarted and lost this check, so the fix wasn't proven. Treat the original code as unsafe. Run the check again, then press Fix and re-run. "), again);
+}
+
+function followFix(id) {
+  $("fix").disabled = true; $("fix-error").textContent = ""; fixProved = false;
   $("fix-live").hidden = false;
   if (fixSource) fixSource.close();
-  fixSource = new EventSource(`/api/scans/${body.id}/events`);
-  fixSource.onmessage = (m) => fixHandle(JSON.parse(m.data));
-  fixSource.onerror = () => checkLost(body.id, () => {
-    fixSource.close(); $("fix").disabled = false;
-    $("fix-error").textContent = "This fix check was lost because SafeRun restarted, so nothing was proven. Press Fix and re-run to try again.";
-  });
-};
+  fixSource = follow(`/api/scans/${id}/events`, id, { message: fixHandle, link: (ok) => connection(ok), lost() {
+    $("fix").disabled = false; $("fix-live").hidden = true; fixLost();
+  } });
+}
 
 function fixHandle(msg) {
   if (msg.type === "stage") {
@@ -433,7 +656,7 @@ function fixHandle(msg) {
     fixProved = true;
     proof(msg.report);
   } else if (msg.type === "cleanup") {
-    $("cleanup").textContent = `Fix sandbox ${msg.status === "deleted" ? "deleted" : "cleanup: " + msg.status}`;
+    $("cleanup").textContent = cleaned(msg.status, "Fix sandbox");
   } else if (msg.type === "error") {
     $("fix-error").textContent = msg.message;
   } else if (msg.type === "end") {
@@ -478,37 +701,64 @@ function proof(r) {
 }
 
 // ---- Feature C: release watch
-let cmpSource = null, fixProved = false, cmpFailed = "";
+let cmpBody = null;
+const LOST_CMP = "SafeRun lost this comparison. That happens when the site restarts, or when the comparison is old.";
 async function startCompare(e) {
   if (e) e.preventDefault();
-  replaying = null;
-  $("cmp-error").textContent = ""; $("cmp-go").disabled = true;
-  const body = { target: $("cmp-target").value, old: $("cmp-old").value.trim(), new: $("cmp-new").value.trim() };
+  if (starting) return;
+  const again = $("intro").hidden;
+  const say = (text) => { if (!again) $("cmp-error").textContent = text; else if ($("cmp-stopped").hidden) siteStatus(text); else $("cmp-stopped-why").textContent = text; };
+  const body = { target: $("cmp-target").value.trim(), old: $("cmp-old").value.trim(), new: $("cmp-new").value.trim() };
+  say(again ? "Starting it again…" : "");
+  if (!body.target || !body.old || !body.new) { say("Fill in the package or repo and both versions."); return; }
+  starting = true; $("cmp-go").disabled = $("cmp-stopped-again").disabled = true;
+  const from = location.href;
   try {
-    const out = await ask("/api/compare", body);
+    const out = await ask("/api/compare", body, say);
+    replaying = null;
+    remember({ id: out.id, mode: "compare", ...body });
+    if (location.href !== from) return resume();
     beginCompare(out.id, body);
-  } catch (err) { $("cmp-error").textContent = err.message; } finally { $("cmp-go").disabled = false; }
+  } catch (err) { if (location.href === from) say(err.message); } finally {
+    starting = false; $("cmp-go").disabled = $("cmp-stopped-again").disabled = false;
+  }
 }
 
+function cmpStopped(why) {
+  if (cmpSource) cmpSource.close();
+  connection(true);
+  for (const side of ["old", "new"]) {
+    const running = $(`cmp-${side}-stages`).querySelector(".stage.running");
+    if (running) running.className = "stage failed";
+    const note = $(`cmp-${side}-stages`).querySelector(".stage-note");
+    if (note) note.textContent = "Stopped";
+    if ($(`cmp-${side}-count`).textContent === "Waiting…") $(`cmp-${side}-count`).textContent = "Not checked";
+  }
+  $("cmp-stopped-why").textContent = why;
+  $("cmp-stopped-again").hidden = !cmpBody || !cmpBody.target;
+  $("cmp-stopped").hidden = false;
+}
+$("cmp-stopped-again").onclick = () => {
+  $("cmp-target").value = cmpBody.target; $("cmp-old").value = cmpBody.old; $("cmp-new").value = cmpBody.new; startCompare();
+};
+
 function beginCompare(id, body, url) {
+  if (source) source.close();
+  cmpBody = body; siteStatus("");
+  setAddress(url ? `?replay=${replaying.name}` : `?compare=${id}`);
+  document.querySelector(".cmp-grid").hidden = false; $("cmp-stopped").hidden = true; $("cmp-error").textContent = "";
   $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
   $("replay-banner").hidden = !replaying;
   if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandboxes" : "local stand-in sandboxes"}). Nothing is running now.`;
   $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
   for (const side of ["old", "new"]) {
-    $(`cmp-${side}-h`).textContent = `${body.target.replace("demo:", "")} ${body[side]}`;
+    $(`cmp-${side}-h`).textContent = `${nameOf(body.target)} ${body[side]}`;
     belt($(`cmp-${side}-stages`), STAGES); $(`cmp-${side}-count`).textContent = "Waiting…";
   }
   cmpFailed = "";
   const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
   if (cmpSource) cmpSource.close();
-  cmpSource = new EventSource(url || `/api/scans/${id}/events`);
-  cmpSource.onerror = () => checkLost(id, () => {
-    cmpSource.close();
-    for (const side of ["old", "new"]) $(`cmp-${side}-count`).textContent = "Lost because SafeRun restarted, so there is no comparison. Press Check something else to start it again.";
-  });
-  cmpSource.onmessage = (m) => {
-    const msg = JSON.parse(m.data);
+  cmpSource = follow(url || `/api/scans/${id}/events`, id, { lost: () => cmpStopped(LOST_CMP), link: (ok) => connection(ok, !!url), message(msg) {
     const side = msg.version ? sideOf(msg.version) : null;
     if (msg.type === "stage" && side) {
       step($(`cmp-${side}-stages`), msg);
@@ -519,13 +769,12 @@ function beginCompare(id, body, url) {
       showDiff(msg.diff);
     } else if (msg.type === "error") {
       cmpFailed = msg.message;
-      $("cmp-title").textContent = msg.message;
     } else if (msg.type === "end") {
       cmpSource.close();
-      if ($("cmp-result").hidden && !replaying) for (const side of ["old", "new"])
-        $(`cmp-${side}-count`).textContent = `${cmpFailed || "The comparison ended without a result."} Nothing was decided, so don't treat the update as safe.`;
+      if ($("cmp-result").hidden) cmpStopped(cmpFailed || "The comparison ended without a result. That's a problem on SafeRun's side, not something you did.");
     }
-  };
+  } });
+  window.scrollTo(0, 0);
 }
 
 function showDiff(d) {
@@ -548,12 +797,13 @@ function showDiff(d) {
 }
 
 $("cmp-form").addEventListener("submit", startCompare);
-$("cmp-again").onclick = () => { if (cmpSource) cmpSource.close(); replaying = null; $("replay-banner").hidden = true; $("compare").hidden = true; $("intro").hidden = false; window.scrollTo(0, 0); };
+$("cmp-again").onclick = () => goHome();
 
 // ---- Replay mode: recorded real runs, clearly labelled
+let gotReplays; const replaysReady = new Promise((done) => { gotReplays = done; });
 async function loadReplays() {
-  const out = await fetch("/api/replays").then((r) => r.json()).catch(() => ({ replays: [] }));
-  replays = out.replays;
+  const res = await getJson("/api/replays");
+  replays = res && res.ok ? res.body.replays : [];
   const list = $("replay-list"); list.replaceChildren();
   for (const r of replays) {
     if (r.mode === "fix") continue;  // played from inside its scan's result
@@ -564,6 +814,7 @@ async function loadReplays() {
     list.append(b);
   }
   $("replays").hidden = !list.children.length;
+  gotReplays(replays);
 }
 
 function playReplay(r) {
@@ -588,3 +839,7 @@ $("sweep").addEventListener("pointermove", (e) => {
   $("sweep").value = Math.min(100, Math.max(0, ((e.clientX - box.left) / box.width) * 100));
   sweepTo($("sweep").value);
 });
+
+// Last, once everything above exists: show what the address names, then ask what this server can do.
+route();
+loadConfig();
