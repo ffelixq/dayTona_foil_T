@@ -15,18 +15,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
 import re
 import tempfile
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +44,8 @@ WEB_DIR = ROOT / "web"
 REPLAY_DIR = ROOT / "replays"
 REPLAY_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 DEMO_NAME = re.compile(r"^demo:([a-z0-9-]{1,40})$")
+# SafeRun's own demo downloads, so the browser extension has something harmful-looking to stop.
+DEMO_DOWNLOAD = re.compile(r"^https?://[^/\s]+/downloads/demo/([a-z0-9-]{1,40})\.zip$")
 KEEP_SCANS = 50
 HEARTBEAT_S = 15
 
@@ -90,6 +94,7 @@ class Scan:
 
 class StartRequest(BaseModel):
     target: str
+    interactive: bool = True   # False: SafeRun clicks through the app itself (the download check)
 
 
 class CompareRequest(BaseModel):
@@ -144,6 +149,9 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 def resolve_target(raw: str, cfg: dict) -> tuple[Target, str]:
     """Turn what the visitor typed into a target and pick the runner. Raises IntakeError."""
     raw = (raw or "").strip()
+    zipped = DEMO_DOWNLOAD.match(raw)
+    if zipped:
+        raw = f"demo:{zipped.group(1)}"
     demo = DEMO_NAME.match(raw)
     if demo:
         name = demo.group(1)
@@ -287,6 +295,22 @@ async def list_replays() -> dict:
     return {"replays": items}
 
 
+@app.get("/downloads/demo/{name}.zip")
+async def demo_download(name: str) -> Response:
+    """Zip of a demo project. With the extension installed, clicking this link gets checked first."""
+    cfg = settings()
+    if name not in cfg["demos"]:
+        raise HTTPException(404, "There's no demo project with that name.")
+    buffer = io.BytesIO()
+    root = DEMO_DIR / name
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and "node_modules" not in path.parts:
+                archive.write(path, f"{name}/{path.relative_to(root)}")
+    return Response(buffer.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
+
+
 @app.get("/api/replays/{name}/events")
 async def replay_events(name: str, speed: float = 1.0) -> StreamingResponse:
     data = _replays().get(name) if REPLAY_NAME.match(name) else None
@@ -325,7 +349,7 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
         raise HTTPException(400, str(error)) from error
     _admit(request, cfg, runner)
     _forget_old()
-    scan = Scan(uuid.uuid4().hex[:12], target, runner)
+    scan = Scan(uuid.uuid4().hex[:12], target, runner, interactive=body.interactive)
     SCANS[scan.id] = scan
     asyncio.create_task(run(scan))
     return {"id": scan.id, "target": {"kind": target.kind, "name": target.name, "url": target.url

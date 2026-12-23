@@ -105,3 +105,21 @@ def test_local_demos_refused_for_remote_visitors(client):
     remote = Raw(appmod.app, client=("203.0.113.9", 5000))
     r = remote.post("/api/scans", json={"target": "demo:tidy-todo"})
     assert r.status_code == 403
+
+
+def test_demo_download_and_its_check(client):
+    import io, zipfile
+    r = client.get("/downloads/demo/sunny-weather.zip")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    names = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
+    assert "sunny-weather/package.json" in names and not any("node_modules" in n for n in names)
+    assert client.get("/downloads/demo/nope.zip").status_code == 404
+    body = client.post("/api/scans", json={"target": "http://localhost:8000/downloads/demo/sunny-weather.zip",
+                                           "interactive": False}).json()
+    assert body["target"]["name"] == "sunny-weather"
+    assert appmod.SCANS[body["id"]].interactive is False
+
+
+def test_download_links_need_live_sandboxes(client):
+    r = client.post("/api/scans", json={"target": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"})
+    assert r.status_code == 400 and "switched off" in r.json()["detail"]

@@ -36,6 +36,11 @@ async function loadConfig() {
       b.onclick = () => { $("target").value = `demo:${name}`; start(); };
       box.append(b);
     }
+    if (cfg.demos.includes("sunny-weather")) {
+      const a = el("a", "mono dim", "Testing the browser extension? Download sunny-weather.zip");
+      a.href = "/downloads/demo/sunny-weather.zip"; a.id = "demo-download";
+      box.append(a);
+    }
     for (const name of cfg.demos) {
       const vs = await fetch(`/api/demos/${name}/versions`).then((r) => r.json()).catch(() => ({ versions: [] }));
       if (vs.versions.length < 2) continue;
@@ -262,6 +267,9 @@ $("start").addEventListener("submit", start);
 $("finish").onclick = async () => { $("finish").disabled = true; await fetch(`/api/scans/${current}/finish`, { method: "POST" }); $("finish").disabled = false; };
 $("again").onclick = () => { replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("run-title").hidden = true; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
 loadConfig();
+// Follow a check that was started elsewhere, such as by the browser extension.
+const followId = new URLSearchParams(location.search).get("scan");
+if (followId && /^[0-9a-f]{12}$/.test(followId)) begin(followId);
 
 // ---- Feature B: fix and prove
 $("fix").onclick = async () => {

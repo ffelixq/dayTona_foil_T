@@ -8,13 +8,14 @@ Built for **ForgeHacks December 2026**, AI + Cybersecurity track.
 
 Developers run code from strangers every day: `npm install`, `pip install`, "clone this repo and run it". A single postinstall script can read your `.env`, `~/.ssh/id_rsa` or `~/.aws/credentials` and upload them. Static scanners read the code; SafeRun watches what the code actually *does*, with bait it can't tell apart from the real thing.
 
-## Three features, one flow
+## Four features, one flow
 
 | | Feature | What you see |
 |---|---|---|
 | A | **Test drive** | The AI works out how to install and start the project. You use the live app through a Daytona preview link while a live feed beside it shows each move: "⚠️ Opened your SSH private key (bait)", "🚨 Tried to send your AWS credentials to cdn.example". |
 | B | **Detect, fix, prove** | One click: the AI writes the smallest patch that removes what was caught. SafeRun applies it in a *new* sandbox with *new* fake secrets, repeats the test, and shows before and after: what no longer happens, what still does, and whether the app still works. |
 | C | **Release watch** | Compare two versions of the same package. Each runs in its own sandbox with the same bait and the same clicks, and SafeRun lists the behaviour that is new in the update. Catches the "1.1.0 was fine, 1.2.0 got hijacked" attack. |
+| D | **Check before you download** | A Chrome extension. Click "Download ZIP" on GitHub, or an npm or PyPI file, and the extension holds the download before it reaches your Downloads folder. SafeRun runs it in a sandbox and clicks through it by itself, then shows the verdict with "Download anyway" or "Cancel". Other file types download normally and the extension marks them "not checked", never "safe". |
 
 Every verdict also compares **what the README promises** with what the code did ("Says it works offline; tried to contact 2 hosts").
 
@@ -76,7 +77,9 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 | `SAFERUN_DISABLED` | Kill switch |
 | `SAFERUN_RECORD_DIR` | Save finished runs for replay |
 
-Tests: `pytest -q` (65 tests, including a real `strace` run when available).
+**Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to `http://localhost:8000` by default; change it in the extension's settings for a hosted SafeRun. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
+
+Tests: `pytest -q` (78 tests, including a real `strace` run when available).
 
 ## Demo projects
 
@@ -101,9 +104,10 @@ saferun/
   trace.py          strace and traffic-trap parsers
   verdict.py        the rules and the promise table
   analyst.py        AI: reads claims, plans setup, explains, writes patches
-  intake.py         input validation
+  intake.py         input validation, including download links
   inbox/            scripts copied into each sandbox (traffic trap, CA setup, app clicker)
 web/                the page
+extension/          Chrome extension: holds checkable downloads until SafeRun has a verdict
 replays/            recorded runs shown in replay mode
 ```
 

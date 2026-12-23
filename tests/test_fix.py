@@ -42,3 +42,34 @@ def test_release_diff_flags_new_secret_theft():
     assert diff["added"][0]["text"] == "Sends your SSH private key to t.example"
     assert "Opens your SSH private key" in [x["text"] for x in diff["added"]]
     assert release_diff(new, old)["verdict"] == "safer"
+
+
+# --- Feature D: download links map back to the project they come from ---------------------
+
+import pytest as _pytest
+from saferun.intake import IntakeError as _IntakeError, parse as _parse
+
+
+@_pytest.mark.parametrize("url,kind,name,version", [
+    ("https://github.com/psf/requests/archive/refs/heads/main.zip", "github", "psf/requests", "main"),
+    ("https://github.com/psf/requests/archive/refs/tags/v2.32.3.tar.gz", "github", "psf/requests", "v2.32.3"),
+    ("https://codeload.github.com/psf/requests/zip/refs/heads/main", "github", "psf/requests", "main"),
+    ("https://github.com/psf/requests/zipball/dev", "github", "psf/requests", "dev"),
+    ("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz", "npm", "left-pad", "1.3.0"),
+    ("https://registry.npmjs.org/@babel/core/-/core-7.26.0.tgz", "npm", "@babel/core", "7.26.0"),
+    ("https://files.pythonhosted.org/packages/f9/9b/ab/requests-2.32.3-py3-none-any.whl", "pip", "requests", "2.32.3"),
+    ("https://files.pythonhosted.org/packages/a/b/c/typing_extensions-4.12.2.tar.gz", "pip", "typing-extensions", "4.12.2"),
+])
+def test_download_links(url, kind, name, version):
+    target = _parse(url)
+    assert (target.kind, target.name, target.version) == (kind, name, version)
+
+
+@_pytest.mark.parametrize("url", [
+    "https://github.com/a/b/archive/refs/heads/../../x.zip",
+    "https://registry.npmjs.org/left-pad/-/right-pad-1.0.0.tgz",
+    "https://files.pythonhosted.org/packages/a/b/notawheel.whl",
+])
+def test_bad_download_links_refused(url):
+    with _pytest.raises(_IntakeError):
+        _parse(url)
