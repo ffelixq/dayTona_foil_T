@@ -145,6 +145,9 @@ def test_proxy_address_on_railway(monkeypatch):
     monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
     req = Request({"type": "http", "client": ("10.0.0.1", 1), "headers": [(b"x-forwarded-for", b"1.2.3.4")]})
     assert appmod.client_ip(req) == "1.2.3.4"
+    req = Request({"type": "http", "client": ("10.0.0.1", 1),
+                   "headers": [(b"x-forwarded-for", b"6.6.6.6"), (b"x-real-ip", b"5.6.7.8")]})
+    assert appmod.client_ip(req) == "5.6.7.8"
 
 
 def test_skill_reading_has_its_own_limits(client, monkeypatch):

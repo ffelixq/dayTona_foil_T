@@ -369,6 +369,8 @@ def client_ip(request: Request) -> str:
     left was written by the visitor and can be faked. Railway's edge replaces the header with
     the visitor's address, and Render appends it, so counting one from the right works on both;
     it is switched on automatically there."""
+    if os.environ.get("RAILWAY_ENVIRONMENT") and request.headers.get("x-real-ip"):
+        return request.headers["x-real-ip"].strip()   # set by Railway's edge (its documented header)
     default = "1" if (os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RENDER")) else "0"
     hops = int(os.environ.get("SAFERUN_PROXY_HOPS", default) or 0)
     direct = request.client.host if request.client else "unknown"
