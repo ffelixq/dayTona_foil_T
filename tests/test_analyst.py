@@ -78,3 +78,13 @@ def test_template_promise_still_reads_offline_claims():
     assert promise["network"] == "internet"
     promise, ok = run(Analyst(None).promise("# Thing\nDoes things.", ""))
     assert promise["network"] == "unknown"
+
+
+def test_explanation_is_told_the_secrets_were_fake():
+    mock, calls = transport([(200, {"headline": "x", "summary": "y", "next_step": "z", "cited": ["P1"]})])
+    verdict = {"status": "malicious", "coverage": [], "findings": [
+        {"severity": "malicious", "title": "Tried to send your AWS credentials to x", "evidence": ["P1"]}]}
+    said, ok = run(Analyst(LLMConfig("k"), transport=mock).explain(verdict, {}, [{"id": "P1", "kind": "send", "target": "x"}]))
+    assert ok and said["next_step"].startswith("Don't install it. If you already did")
+    system = calls[0]["messages"][0]["content"]
+    assert "fake secrets" in system and "If you already installed it" in system
