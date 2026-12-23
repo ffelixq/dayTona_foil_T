@@ -137,3 +137,11 @@ def test_proxy_address_and_daily_cap(client, monkeypatch):
     assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 201
     r = client.post("/api/scans", json={"target": "demo:tidy-todo"})
     assert r.status_code == 429 and "today" in r.json()["detail"]
+
+
+def test_proxy_address_on_railway(monkeypatch):
+    from starlette.requests import Request
+    monkeypatch.delenv("SAFERUN_PROXY_HOPS", raising=False)
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
+    req = Request({"type": "http", "client": ("10.0.0.1", 1), "headers": [(b"x-forwarded-for", b"1.2.3.4")]})
+    assert appmod.client_ip(req) == "1.2.3.4"

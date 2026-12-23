@@ -80,7 +80,18 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 
 **Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to `http://localhost:8000` by default; change it in the extension's settings for a hosted SafeRun. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
 
-Tests: `pytest -q` (80 tests, including a real `strace` run when available).
+Tests: `pytest -q` (81 tests, including a real `strace` run when available).
+
+## Host it on Railway
+
+`railway.json` builds the Dockerfile and checks `/api/config` before switching traffic over.
+
+1. Sign in at railway.com with GitHub, choose **New Project → Deploy from GitHub repo**, and pick this repository.
+2. In the service's **Settings → Source**, choose the branch to deploy.
+3. In **Variables**, add `DAYTONA_API_KEY` and `LLM_API_KEY`. Everything else has a safe default in the Dockerfile.
+4. In **Settings → Networking**, press **Generate Domain** to get the public `….up.railway.app` address.
+
+Measured costs: SafeRun idles at about 50 MB of memory and 0.2% of one CPU, and a live check peaks near 140 MB. That is roughly USD 0.50 to 1.50 a month of Railway usage when running all day, inside the free plan's USD 5. Railway replaces the visitor address headers at its edge, and SafeRun reads them automatically there, so the per-visitor limits can't be dodged by faking an address.
 
 ## Host it free on Render
 
@@ -93,7 +104,7 @@ Tests: `pytest -q` (80 tests, including a real `strace` run when available).
 What to expect on the free plan:
 - The service sleeps after 15 minutes without visitors, and the first visit after that takes about a minute.
 - Running checks live in memory, so a restart mid-check loses that check. Its Daytona sandbox still deletes itself, because every sandbox has a 30-minute time limit.
-- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 40 checks a day. `SAFERUN_DISABLED=true` pauses checks without redeploying.
+- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 40 checks a day (the Dockerfile defaults, used on any host). `SAFERUN_DISABLED=true` pauses checks without redeploying.
 - Memory: SafeRun idles near 50 MB and peaked near 140 MB during a live check, well under the 512 MB limit.
 
 ## Demo projects

@@ -361,8 +361,11 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
 def client_ip(request: Request) -> str:
     """The visitor's address. Behind a host's proxy (SAFERUN_PROXY_HOPS=1 on Render) it is the
     entry that proxy appended to X-Forwarded-For, counted from the right, because anything to its
-    left was written by the visitor and can be faked."""
-    hops = int(os.environ.get("SAFERUN_PROXY_HOPS", "0") or 0)
+    left was written by the visitor and can be faked. Railway's edge replaces the header with
+    the visitor's address, and Render appends it, so counting one from the right works on both;
+    it is switched on automatically there."""
+    default = "1" if (os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RENDER")) else "0"
+    hops = int(os.environ.get("SAFERUN_PROXY_HOPS", default) or 0)
     direct = request.client.host if request.client else "unknown"
     if hops <= 0:
         return direct
