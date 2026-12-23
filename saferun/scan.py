@@ -266,6 +266,41 @@ async def fetch(s: Session) -> bool:
     return True
 
 
+READ_INSTRUCTIONS = r"""
+import json, os, sys
+names = {"skill.md", "claude.md", "agents.md", "gemini.md", ".cursorrules", "copilot-instructions.md"}
+found, complete = {}, True
+for folder, inside, files in os.walk(sys.argv[1]):
+    inside[:] = [d for d in inside if d not in (".git", "node_modules", ".saferun-wheels")]
+    for name in sorted(files):
+        path = os.path.join(folder, name)
+        if name.lower() not in names or os.path.islink(path):
+            continue
+        data = open(path, "rb").read(80001)
+        if len(found) >= 25 or len(data) > 80000:
+            complete = False
+            continue
+        found[os.path.relpath(path, sys.argv[1])] = data.decode("utf-8", "replace")
+print(json.dumps({"files": found, "complete": complete}))
+"""
+
+
+async def read_instructions(s: Session) -> dict | None:
+    """AI read of any text in the project that tells an AI assistant what to do. None if there is none.
+    It is reported beside the verdict and never changes it."""
+    await s.box.upload({f"{WORK}/instructions.py": READ_INSTRUCTIONS.encode()})
+    out = (await s.sh(f"python3 {WORK}/instructions.py {shlex.quote(s.project)}", timeout=30)).output
+    try:
+        found = json.loads(out.strip().splitlines()[-1])
+        files, complete = dict(found["files"]), bool(found["complete"])
+    except (ValueError, IndexError, KeyError, TypeError):
+        return {"files": 1, "reviewed": False, "concerns": []}  # couldn't look, so don't claim a clean read
+    if not files and complete:
+        return None
+    review = await s.analyst.review_instructions(files)
+    return {**review, "reviewed": review["reviewed"] and complete}
+
+
 def install_command(s: Session) -> str:
     if s.target.kind == "pip":
         return (f"python3 -m venv {s.home}/.venv-saferun && . {s.home}/.venv-saferun/bin/activate && "
@@ -428,18 +463,20 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     await s.stage("promise", "running", "Reading what it claims to do")
     promise, promise_ai = await analyst.promise(s.readme, s.manifests)
     await emit({"type": "promise", "promise": promise, "ai": promise_ai})
+    instructions = await read_instructions(s)
+    extra = {"instructions": instructions} if instructions else None
     await s.stage("promise", "done")
 
     if not await lockdown(s, network_ready):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise,
-                            promise_ai=promise_ai)
+                            promise_ai=promise_ai, extra=extra)
     watcher = Watcher(s)
     installed = await install(s, watcher)
     plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
     plan = plan or default_plan(s)
     run_completed = await run_it(s, watcher, plan, installed, interactive=interactive, stop=stop)
     return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started,
-                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai)
+                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai, extra=extra)
 
 
 async def setup_and_fetch(s: Session) -> bool:

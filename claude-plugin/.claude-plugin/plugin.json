@@ -1,0 +1,19 @@
+{
+  "name": "saferun",
+  "displayName": "SafeRun guard",
+  "version": "0.1.0",
+  "description": "Pauses git clone, npm, pip and skill use until SafeRun has checked the code in a throwaway sandbox",
+  "author": { "name": "SafeRun team" },
+  "repository": "https://github.com/ffelixq/dayTona_foil_T",
+  "license": "MIT",
+  "keywords": ["security", "sandbox", "supply-chain"],
+  "engines": { "claude-code": ">=2.1.332" },
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "SafeRun address",
+      "description": "Where SafeRun is running. Keep the default if you run it on this computer.",
+      "default": "http://localhost:8000"
+    }
+  }
+}

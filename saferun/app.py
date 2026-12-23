@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from dotenv import load_dotenv
 
@@ -95,6 +95,11 @@ class Scan:
 class StartRequest(BaseModel):
     target: str
     interactive: bool = True   # False: SafeRun clicks through the app itself (the download check)
+
+
+class SkillReviewRequest(BaseModel):
+    name: str = Field(max_length=200)
+    files: dict[str, str] = Field(max_length=40)
 
 
 class CompareRequest(BaseModel):
@@ -363,7 +368,7 @@ def _admit(request: Request, cfg: dict, runner: str) -> None:
     if cfg["disabled"]:
         raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
     if _running >= cfg["max_running"]:
-        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.")
+        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.", {"Retry-After": "20"})
     ip = request.client.host if request.client else "unknown"
     if _rate_limited(ip, cfg):
         raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
@@ -385,6 +390,26 @@ async def fix_scan(scan_id: str, request: Request) -> dict:
     SCANS[scan.id] = scan
     asyncio.create_task(run(scan))
     return {"id": scan.id, "parent": before.id, "mode": "fix"}
+
+
+@app.post("/api/skills/review")
+async def review_skill(body: SkillReviewRequest, request: Request) -> dict:
+    """An AI read of a skill's text for the Claude Code plugin. Nothing is run and nothing is stored."""
+    cfg = settings()
+    if cfg["disabled"]:
+        raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
+    if not cfg["ai"]:
+        raise HTTPException(503, "Reading skills needs the AI, which isn't set up on this server.")
+    if sum(len(p) + len(t) for p, t in body.files.items()) > 250_000:
+        raise HTTPException(413, "That skill is too big to read.")
+    ip = request.client.host if request.client else "unknown"
+    if _rate_limited(f"skills {ip}", {"per_ip_per_hour": cfg["per_ip_per_hour"] * 10}):
+        raise HTTPException(429, "You've hit the hourly limit for reading skills. Please try again later.")
+    analyst = Analyst(LLMConfig.from_env())
+    review = await analyst.review_instructions(body.files)
+    if not review["reviewed"] and not review["concerns"] and any(c["reason"] == "HTTP 429" for c in analyst.calls):
+        raise HTTPException(503, "SafeRun's AI has reached its usage limit. Please try again later.")
+    return review
 
 
 @app.post("/api/compare", status_code=201)

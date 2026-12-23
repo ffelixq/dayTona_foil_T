@@ -8,7 +8,7 @@ Built for **ForgeHacks December 2026**, AI + Cybersecurity track.
 
 Developers run code from strangers every day: `npm install`, `pip install`, "clone this repo and run it". A single postinstall script can read your `.env`, `~/.ssh/id_rsa` or `~/.aws/credentials` and upload them. Static scanners read the code; SafeRun watches what the code actually *does*, with bait it can't tell apart from the real thing.
 
-## Four features, one flow
+## Five features, one flow
 
 | | Feature | What you see |
 |---|---|---|
@@ -16,6 +16,7 @@ Developers run code from strangers every day: `npm install`, `pip install`, "clo
 | B | **Detect, fix, prove** | One click: the AI writes the smallest patch that removes what was caught. SafeRun applies it in a *new* sandbox with *new* fake secrets, repeats the test, and shows before and after: what no longer happens, what still does, and whether the app still works. |
 | C | **Release watch** | Compare two versions of the same package. Each runs in its own sandbox with the same bait and the same clicks, and SafeRun lists the behaviour that is new in the update. Catches the "1.1.0 was fine, 1.2.0 got hijacked" attack. |
 | D | **Check before you download** | A Chrome extension. Click "Download ZIP" on GitHub, or an npm or PyPI file, and the extension holds the download before it reaches your Downloads folder. SafeRun runs it in a sandbox and clicks through it by itself, then shows the verdict with "Download anyway" or "Cancel". Other file types download normally and the extension marks them "not checked", never "safe". |
+| E | **Guard your AI assistant** | A Claude Code plugin. When Claude tries to clone a repo, install a package or use a skill, the command is held until SafeRun has tested it. Malicious code is blocked, and anything suspicious or not checked is put to you. Other AI apps can use the same check through an MCP connector. |
 
 Every verdict also compares **what the README promises** with what the code did ("Says it works offline; tried to contact 2 hosts").
 
@@ -71,7 +72,7 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 | Setting | Meaning |
 |---|---|
 | `DAYTONA_API_KEY` | Daytona key with `write:sandboxes` and `delete:sandboxes` |
-| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Any OpenAI-compatible endpoint; defaults to GroqCloud `openai/gpt-oss-120b`, falling back to `llama-3.3-70b-versatile` |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Any OpenAI-compatible endpoint; defaults to GroqCloud `openai/gpt-oss-120b`, falling back to `openai/gpt-oss-20b` |
 | `SAFERUN_LIVE` | `true` to create real sandboxes |
 | `SAFERUN_MAX_RUNNING`, `SAFERUN_PER_IP_PER_HOUR` | Limits |
 | `SAFERUN_DISABLED` | Kill switch |
@@ -79,7 +80,13 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 
 **Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to `http://localhost:8000` by default; change it in the extension's settings for a hosted SafeRun. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
 
-Tests: `pytest -q` (78 tests, including a real `strace` run when available).
+**Claude Code guard (feature E):** with SafeRun running, type this in Claude Code, then see [claude-plugin/README.md](claude-plugin/README.md) for other AI apps and for what the guard can't see.
+
+```
+/plugin install saferun --marketplace ffelixq/daytona_foil_t
+```
+
+Tests: `pytest -q` (126 tests, including a real `strace` run when available).
 
 ## Demo projects
 
@@ -108,6 +115,7 @@ saferun/
   inbox/            scripts copied into each sandbox (traffic trap, CA setup, app clicker)
 web/                the page
 extension/          Chrome extension: holds checkable downloads until SafeRun has a verdict
+claude-plugin/      Claude Code guard and the MCP connector for other AI apps
 replays/            recorded runs shown in replay mode
 ```
 

@@ -1,0 +1,12 @@
+{
+  "name": "saferun",
+  "description": "SafeRun: check repos, packages and skills in a throwaway sandbox before Claude installs them",
+  "owner": { "name": "SafeRun team" },
+  "plugins": [
+    {
+      "name": "saferun",
+      "source": "./claude-plugin",
+      "description": "Pauses clones, installs and new skills until SafeRun has checked them"
+    }
+  ]
+}
