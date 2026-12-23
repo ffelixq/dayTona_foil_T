@@ -18,7 +18,7 @@ services:
       - key: SAFERUN_PER_IP_PER_HOUR
         value: "4"
       - key: SAFERUN_PER_DAY           # all visitors together, protects the Daytona and Groq allowance
-        value: "40"
+        value: "25"
       - key: SAFERUN_DISABLED          # set to true to pause checks without redeploying
         value: "false"
       - key: DAYTONA_API_KEY

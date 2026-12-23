@@ -111,7 +111,7 @@ Measured costs: SafeRun idles at about 50 MB of memory and 0.2% of one CPU, and 
 What to expect on the free plan:
 - The service sleeps after 15 minutes without visitors, and the first visit after that takes about a minute.
 - Running checks live in memory, so a restart mid-check loses that check. Its Daytona sandbox still deletes itself, because every sandbox has a 30-minute time limit.
-- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 40 checks a day (the Dockerfile defaults, used on any host). `SAFERUN_DISABLED=true` pauses checks without redeploying.
+- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 25 checks a day, which keeps Groq's free daily AI allowance from running out (the Dockerfile defaults, used on any host). `SAFERUN_DISABLED=true` pauses checks without redeploying.
 - Memory: SafeRun idles near 50 MB and peaked near 140 MB during a live check, well under the 512 MB limit.
 
 ## Demo projects

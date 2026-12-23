@@ -112,11 +112,16 @@ class Analyst:
     def available(self) -> bool:
         return self.config is not None
 
-    async def _chat(self, system: str, user: str, *, max_tokens: int = 1200) -> dict | None:
+    async def _chat(self, system: str, user: str, *, max_tokens: int = 1200, light: bool = False) -> dict | None:
+        """light=True tries the smaller model first: Groq's free daily allowance is per model, so
+        simple reading jobs (claims, setup plan) spend the small model's and leave the big one for
+        explanations, instruction reviews and patches."""
         if not self.config:
             self.calls.append({"model": None, "ok": False, "reason": "not configured"})
             return None
         models = [self.config.model] + ([self.config.fallback_model] if self.config.fallback_model else [])
+        if light:
+            models.reverse()
         async with httpx.AsyncClient(base_url=self.config.base_url, timeout=self._timeout,
                                      transport=self._transport) as client:
             for model in [m for m in models for _ in range(2)]:   # each model gets one retry
@@ -164,7 +169,7 @@ class Analyst:
                   '"deletes_files": true only if its job is deleting or cleaning files outside its folder, '
                   '"category": short label such as "weather CLI"}.')
         parsed = await self._chat(system, "Package metadata:\n" + untrusted(metadata, 4000) +
-                                  "\n\nREADME:\n" + untrusted(readme, 12000), max_tokens=600)
+                                  "\n\nREADME:\n" + untrusted(readme, 12000), max_tokens=600, light=True)
         if not parsed:
             return {"summary": _first_sentence(readme) or "No description was available.", "network": _network_keywords(readme),
                     "expected_hosts": [], "reads_secrets": False, "deletes_files": False, "category": "unknown"}, False
@@ -186,7 +191,7 @@ class Analyst:
                   '"start": one shell command that starts it (for web apps bind to 0.0.0.0), '
                   '"port": port number for web apps or null, "try": for CLIs, one example command a user would run}.')
         parsed = await self._chat(system, "Files:\n" + untrusted(listing, 4000) + "\n\nManifests:\n" +
-                                  untrusted(manifests, 6000) + "\n\nREADME:\n" + untrusted(readme, 8000), max_tokens=500)
+                                  untrusted(manifests, 6000) + "\n\nREADME:\n" + untrusted(readme, 8000), max_tokens=500, light=True)
         if not parsed:
             return {}, False
         def commands(value: Any, n: int) -> list[str]:
