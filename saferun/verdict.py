@@ -10,12 +10,20 @@ Statuses, most serious first: malicious, suspicious, safe, incomplete.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 SUSPICIOUS_PROGRAMS = ("curl", "wget", "nc", "ncat", "netcat", "socat", "scp", "ssh", "telnet", "base64",
                        "openssl", "powershell", "certutil", "crontab", "systemctl", "chmod", "xxd")
-SHELL_TRICKS = ("| sh", "|sh", "| bash", "|bash", "bash -i", "/dev/tcp/", "eval ", "base64 -d", "base64 --decode",
+SHELL_TRICKS = ("| sh", "|sh", "| bash", "|bash", "bash -i", "/dev/tcp/", "base64 -d", "base64 --decode",
                 "nohup ", "disown")
+EVAL = re.compile(r"(?<![-\w])eval ")   # the shell's eval, not node's --eval
+# Download addresses that only the tool's own makers can publish to. Fetching from them while installing is
+# how these well-known tools work. Shared hosts such as github.com are left out: anyone can publish there.
+MAKERS = ("nodejs.org", "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
+          "binaries.prisma.sh", "download.cypress.io", "cdn.playwright.dev", "playwright.download.prss.microsoft.com")
+MAKER_PATHS = ("https://storage.googleapis.com/chrome-for-testing-public/",
+               "https://googlechromelabs.github.io/chrome-for-testing/")
 ORDER = {"malicious": 3, "suspicious": 2, "safe": 1, "incomplete": 0}
 
 DEFAULT_PROMISE = {
@@ -59,6 +67,13 @@ def _host(event: dict) -> str:
     return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
 
 
+def _from_maker(host: str, group: list[dict]) -> bool:
+    if host.lower() in MAKERS:
+        return True
+    asked = [str(e.get("target", "")) for e in group if e["kind"] == "send"]
+    return bool(asked) and all(t.startswith(MAKER_PATHS) for t in asked)
+
+
 def _expected(host: str, promise: dict) -> bool:
     host = host.lower()
     return any(host == h.lower() or host.endswith("." + h.lower()) for h in promise.get("expected_hosts") or [])
@@ -99,6 +114,10 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
         if key in leaked_keys:
             continue
         name = label(key) if key else event["target"]
+        if _own_settings(event, promise, outbound):
+            findings.append(Finding("info", "Read its own .env settings file, which is normal for an app. "
+                                    "The keys inside weren't sent anywhere", [event["id"]], None, event.get("phase")))
+            continue
         if promise.get("reads_secrets"):
             findings.append(Finding("info", f"Read {name}, which its description says it needs", [event["id"]],
                                     True, event.get("phase")))
@@ -124,6 +143,10 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
         ids = [e["id"] for e in group if e["id"] not in reported][:5]
         if not ids:
             continue
+        if _from_maker(host, group):
+            findings.append(Finding("info", f"Tried to download from {host}, the official address for a tool it uses. "
+                                    "We blocked it", ids, None, group[0].get("phase")))
+            continue
         during_install = any(e.get("phase") == "install" for e in group)
         if promise.get("network") == "none" or during_install:
             why = "during installation" if during_install else "but says it works offline"
@@ -141,7 +164,7 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
             continue
         command = event["target"]
         program = (event.get("program") or command.split(" ", 1)[0]).rsplit("/", 1)[-1]
-        trick = next((t for t in SHELL_TRICKS if t in command), None)
+        trick = next((t for t in SHELL_TRICKS if t in command), None) or EVAL.search(command)
         if trick or (program in SUSPICIOUS_PROGRAMS and event.get("phase") == "install"):
             findings.append(Finding("suspicious", f"Ran `{command[:80]}`" + (" during installation"
                                     if event.get("phase") == "install" else ""), [event["id"]], None,
@@ -166,7 +189,16 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
     else:
         status = "incomplete"
     findings.sort(key=lambda f: -{"malicious": 3, "suspicious": 2, "info": 1}[f.severity])
-    return Verdict(status, findings, promise_table(events, promise, reads, outbound), coverage)
+    table_reads = [e for e in reads if not _own_settings(e, promise, outbound)]
+    return Verdict(status, findings, promise_table(events, promise, table_reads, outbound), coverage)
+
+
+def _own_settings(event: dict, promise: dict, outbound: list[dict]) -> bool:
+    """An app reading the .env in its own folder when it runs is ordinary. It stops being ordinary during
+    installation, or when an app that says it works offline goes online afterwards."""
+    if event.get("bait") != "env" or event.get("phase") != "run":
+        return False
+    return promise.get("network") != "none" or not any(o.get("time", "") >= event.get("time", "") for o in outbound)
 
 
 def _dedupe(findings: list[Finding]) -> list[Finding]:

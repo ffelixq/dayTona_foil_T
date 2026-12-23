@@ -65,9 +65,9 @@ def test_download_failures_say_why(kind, output, version, expect):
 def test_a_repo_with_nothing_to_run_is_not_called_safe():
     s = scanmod.Session(box=None, target=Target("github", "a/b", None, "https://github.com/a/b"),
                         emit=None, analyst=None)
-    s.manifests, s.listing = "", "./README.md\n./docs/guide.md\n"
+    s.facts = {"files": ["README.md", "docs"], "node": None, "python": {}, "projects": [], "languages": []}
     assert scanmod.nothing_to_run(s)
-    s.listing += "./src/main.py\n"
+    s.facts["files"].append("main.py")
     assert not scanmod.nothing_to_run(s)
 
 

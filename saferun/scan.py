@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
+from . import start as starting
 from . import trace as tracing
 from .analyst import Analyst
 from .bait import BaitKit, make_kit
@@ -78,6 +79,8 @@ class Session:
     readme: str = ""
     manifests: str = ""
     listing: str = ""
+    facts: dict = field(default_factory=dict)
+    branch: str = ""
     allow_transparent: bool = True
     wrapped: set = field(default_factory=set)
 
@@ -105,7 +108,8 @@ async def prepare(s: Session) -> None:
     s.home = (await s.sh('printf %s "$HOME"')).output.strip() or "/home/daytona"
     s.project = s.home.rstrip("/") + "/project"
     await s.sh(f"rm -rf {WORK} && mkdir -p {WORK}")
-    files = {f"{WORK}/{name}": (INBOX / name).read_bytes() for name in ("egress.py", "setup.sh", "exercise.py")}
+    files = {f"{WORK}/{name}": (INBOX / name).read_bytes() for name in
+             ("egress.py", "setup.sh", "exercise.py", "look.py", "pyfetch.py", "load.py", "load.js")}
     await s.box.upload(files)
     bundle = (await s.sh(f"sh {WORK}/setup.sh {WORK}", timeout=60)).output.strip().splitlines()[-1:]
     bundle_path = bundle[0] if bundle and bundle[0].endswith(".crt") else ""
@@ -239,12 +243,7 @@ def fetch_problem(kind: str, output: str, version: str | None = None) -> str:
 async def fetch(s: Session) -> bool:
     t, p = s.target, shlex.quote(s.project)
     if t.kind == "github":
-        ref = f"--branch {shlex.quote(t.version)} " if t.version else ""
-        result = await s.sh(f"GIT_TERMINAL_PROMPT=0 timeout 110 git clone --depth 1 --single-branch {ref}"
-                            f"{shlex.quote(t.url.split('/tree/')[0])}.git {p} 2>&1", timeout=120)
-        if result.exit_code != 0:
-            out = result.output + (" timed out" if result.exit_code == 124 else "")
-            s.fetch_error = fetch_problem("github", out, t.version)
+        if not await clone(s):
             return False
         size = (await s.sh(f"du -sm {p} 2>/dev/null | cut -f1")).output.strip()
         if size.isdigit() and int(size) > MAX_PROJECT_MB:
@@ -253,18 +252,18 @@ async def fetch(s: Session) -> bool:
             return False
     elif t.kind == "npm":
         spec = shlex.quote(t.name + (f"@{t.version}" if t.version else ""))
-        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error >/tmp/pack.txt 2>&1 && "
-                            f"tar xzf $(tail -1 /tmp/pack.txt) --strip-components=1 && rm -f *.tgz; "
+        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error --no-update-notifier "
+                            f">/dev/null 2>/tmp/pack.txt && tar xzf *.tgz --strip-components=1 && rm -f *.tgz; "
                             f"rc=$?; cat /tmp/pack.txt; exit $rc", timeout=120)
         if result.exit_code != 0:
             s.fetch_error = fetch_problem("npm", result.output, t.version)
             return False
     elif t.kind == "pip":
         spec = shlex.quote(t.name + (f"=={t.version}" if t.version else ""))
-        result = await s.sh(f"mkdir -p {p}/.saferun-wheels && cd {p} && pip download --no-deps --no-binary :none: "
-                            f"-d .saferun-wheels {spec} -q 2>&1", timeout=120)
-        if result.exit_code != 0:
-            s.fetch_error = fetch_problem("pip", result.output, t.version)
+        await s.sh(f"mkdir -p {p}")
+        got = await fetch_python(s, [t.name + (f"=={t.version}" if t.version else "")])
+        if got is None or got["missing"]:
+            s.fetch_error = fetch_problem("pip", got["missing"][0]["why"] if got else "", t.version)
             return False
     elif t.kind == "bundle":  # a fixed version SafeRun made itself; t.url is the fix check's id
         kept = get_bundle(t.url)
@@ -297,22 +296,80 @@ async def fetch(s: Session) -> bool:
             python_deps += [d for d in data.get("build-system", {}).get("requires", []) if isinstance(d, str)][:20]
         except (tomllib.TOMLDecodeError, AttributeError):
             pass
-    quoted = " ".join(shlex.quote(d) for d in dict.fromkeys(python_deps))
-    deps = (f"cd {p} && mkdir -p .saferun-wheels && "
-            f"if [ -f package.json ]; then npm install --ignore-scripts --no-audit --no-fund --silent; fi; "
-            f"if [ -f requirements.txt ]; then pip download -q -d .saferun-wheels -r requirements.txt; fi; "
-            f"if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f requirements.txt ]; then "
-            f"pip download -q -d .saferun-wheels {quoted}; fi; true")
-    if s.target.kind == "pip":
-        deps = (f"cd {p} && pip download -q -d .saferun-wheels setuptools wheel && "
-                f"pip download -q -d .saferun-wheels .saferun-wheels/* 2>/dev/null; true")
-    await s.sh(deps, timeout=INSTALL_LIMIT_S)
+    # What a user of a published package gets doesn't include its development tools.
+    omit = "--omit=dev " if t.kind == "npm" else ""
+    await s.sh(f"cd {p} && if [ -f package.json ]; then npm install {omit}--ignore-scripts --no-audit --no-fund "
+               f"--silent; fi; true", timeout=INSTALL_LIMIT_S)
+    is_python = (await s.sh(f"cd {p} && ls pyproject.toml setup.py requirements.txt 2>/dev/null")).output.strip()
+    if t.kind == "pip":
+        await fetch_python(s, python_deps)
+    elif is_python:
+        got = await fetch_python(s, python_deps, project=True)
+        if got is None:
+            s.notes.append("Downloading its Python dependencies took too long, so some may be missing.")
+        elif got["skipped"]:
+            s.notes.append("Some Python dependencies are links or local folders, which SafeRun doesn't download: "
+                           + ", ".join(got["skipped"][:3]))
     s.readme = (await s.sh(f"cd {p} && cat README* readme* 2>/dev/null | head -c 20000")).output
     s.manifests = (await s.sh(f"cd {p} && for f in package.json pyproject.toml setup.py setup.cfg requirements.txt; do "
                               f"[ -f $f ] && echo \"--- $f\" && head -c 4000 $f; done; true")).output
     s.listing = (await s.sh(f"cd {p} && find . -path ./node_modules -prune -o -path ./.git -prune -o "
                             f"-path ./.saferun-wheels -prune -o -type f -print | head -80")).output
+    looked = (await s.sh(f"python3 {WORK}/look.py {p}" + (f" {shlex.quote(t.name)}" if t.kind == "pip" else ""),
+                         timeout=60)).output
+    try:
+        s.facts = json.loads(looked.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        s.facts = {}
+    wheel = s.facts.get("wheel") or {}
+    if wheel.get("readme"):  # a PyPI package describes itself inside its wheel
+        s.readme, s.listing = wheel["readme"][:20000], "\n".join(wheel.get("files") or [])
     return True
+
+
+async def clone(s: Session) -> bool:
+    """Clone a GitHub repository. In /tree/a/b/c the branch may be "a", "a/b" or "a/b/c"; the rest is a folder."""
+    t, p = s.target, shlex.quote(s.project)
+    repo = shlex.quote(t.url.split("/tree/")[0] + ".git")
+    branch, folder = t.version, ""
+    if t.version and "/" in t.version:
+        listed = (await s.sh(f"GIT_TERMINAL_PROMPT=0 timeout 40 git ls-remote --heads --tags {repo} 2>&1", timeout=60)).output
+        names = {line.split("\t", 1)[1].split("/", 2)[-1] for line in listed.splitlines() if "\trefs/" in line}
+        parts = t.version.strip("/").split("/")
+        for n in range(len(parts), 0, -1):
+            if "/".join(parts[:n]) in names:
+                branch, folder = "/".join(parts[:n]), "/".join(parts[n:])
+                break
+    ref = f"--branch {shlex.quote(branch)} " if branch else ""
+    dest = f"{WORK}/clone" if folder else p
+    result = await s.sh(f"GIT_TERMINAL_PROMPT=0 timeout 110 git clone --depth 1 --single-branch {ref}"
+                        f"{repo} {dest} 2>&1", timeout=120)
+    if result.exit_code != 0:
+        out = result.output + (" timed out" if result.exit_code == 124 else "")
+        s.fetch_error = fetch_problem("github", out, branch)
+        return False
+    s.branch = (await s.sh(f"git -C {dest} rev-parse --abbrev-ref HEAD 2>/dev/null")).output.strip()
+    if folder:
+        # realpath keeps a link inside the repository from pointing anywhere else in the sandbox.
+        moved = await s.sh(f"src=$(realpath {dest}/{shlex.quote(folder)}) && [ -d \"$src\" ] && "
+                           f"case \"$src\" in $(realpath {dest})/*) mv \"$src\" {p};; *) exit 1;; esac")
+        if moved.exit_code != 0:
+            s.fetch_error = (f"Couldn't check it: the repository has no folder called \"{folder}\" on the branch "
+                             f"\"{branch}\". Open the folder on GitHub and copy the link from there.")
+            return False
+    return True
+
+
+async def fetch_python(s: Session, specs: list[str], *, project: bool = False) -> dict | None:
+    """Download Python packages without running any of their code. None if it didn't finish."""
+    await s.box.upload({f"{WORK}/specs.json": json.dumps(specs).encode()})
+    out = (await s.sh(f"python3 {WORK}/pyfetch.py {shlex.quote(s.project)}/.saferun-wheels {WORK}/specs.json"
+                      + (f" {shlex.quote(s.project)}" if project else ""), timeout=INSTALL_LIMIT_S)).output
+    try:
+        got = json.loads(out.strip().splitlines()[-1])
+        return got if isinstance(got, dict) and "missing" in got else None
+    except (ValueError, IndexError):
+        return None
 
 
 READ_INSTRUCTIONS = r"""
@@ -353,7 +410,8 @@ async def read_instructions(s: Session) -> dict | None:
 def install_command(s: Session) -> str:
     if s.target.kind == "pip":
         return (f"python3 -m venv {s.home}/.venv-saferun && . {s.home}/.venv-saferun/bin/activate && "
-                f"pip install --no-index --find-links .saferun-wheels .saferun-wheels/*")
+                f"pip install -q --no-index --find-links .saferun-wheels "
+                + shlex.quote(s.target.name + (f"=={s.target.version}" if s.target.version else "")))
     # npm rebuild runs the install scripts of every dependency and of the project itself.
     return ("if [ -f package.json ]; then npm rebuild --foreground-scripts; fi; "
             "if [ -f pyproject.toml ] || [ -f setup.py ]; then python3 -m venv ~/.venv-saferun && "
@@ -517,8 +575,9 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     if not await setup_and_fetch(s):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started)
     if nothing_to_run(s):
-        await s.stage("promise", "failed", NOTHING_TO_RUN)
-        s.notes.append(NOTHING_TO_RUN)
+        why = starting.why_nothing(s.facts, s.target.url, s.branch)
+        await s.stage("promise", "failed", why)
+        s.notes.append(why)
         return await finish(s, run_completed=False, monitoring_ok=False, started=started)
 
     await s.stage("promise", "running", "Reading what it claims to do")
@@ -533,21 +592,18 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
                             promise_ai=promise_ai, extra=extra)
     watcher = Watcher(s)
     installed = await install(s, watcher)
-    plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
-    plan = plan or default_plan(s)
+    plan, plan_ai = default_plan(s), False
+    if not plan:  # only then spend an AI request on it
+        plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
     run_completed = await run_it(s, watcher, plan, installed, interactive=interactive, stop=stop)
     return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started,
                         promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai, extra=extra)
 
 
-CODE_FILE = re.compile(r"\.(py|js|mjs|cjs|ts|sh|rb|go|rs|java|php|pl)$|(^|/)(Makefile|Dockerfile)$", re.M)
-NOTHING_TO_RUN = ("There's nothing here SafeRun can run: no package.json, setup.py, pyproject.toml, "
-                  "requirements.txt or code files at the top level. If this is a collection of projects, "
-                  "paste the link to one project's folder or branch instead. Nothing was decided about it.")
-
-
 def nothing_to_run(s: Session) -> bool:
-    return s.target.kind == "github" and not s.manifests.strip() and not CODE_FILE.search(s.listing or "")
+    """No manifest to install from and nothing we know how to start."""
+    return (s.target.kind == "github" and bool(s.facts) and not s.manifests.strip() and not default_plan(s)
+            and not any(f.endswith((".py", ".js", ".mjs", ".cjs", ".ts", ".sh")) for f in s.facts.get("files") or []))
 
 
 async def setup_and_fetch(s: Session) -> bool:
@@ -609,56 +665,127 @@ async def install(s: Session, watcher: "Watcher") -> bool:
 
 async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *, interactive: bool,
                  stop: asyncio.Event | None) -> bool:
+    start = plan.get("start") or plan.get("try") or ""
+    if not start:
+        why = starting.why_nothing(s.facts, s.target.url, s.branch)
+        if s.manifests.strip():
+            why = ("We couldn't work out how to start it, so only its installation was watched. "
+                   + (why if s.facts.get("projects") else "Its own page may say which package to check instead."))
+        s.notes.append(why)
+        await s.stage("run", "failed", why)
+        return False
     await s.stage("run", "running", "Starting it")
     log = watcher.add("run")
-    start = plan.get("start") or plan.get("try") or ""
     run_completed = installed
-    if not start:
-        s.notes.append("We couldn't work out how to start it, so only installation was watched.")
-    elif plan.get("kind") == "web" and plan.get("port"):
-        port = plan["port"]
-        s.env["PORT"] = str(port)
-        await s.background(start, log, f"{WORK}/run.done", f"{WORK}/run.out")
-        up = await watch_until(watcher, lambda: _port_open(s, port), 45)
-        if up:
-            url = None
-            if interactive:
-                try:
-                    url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
-                except Exception:  # noqa: BLE001 - the check still runs without a preview
-                    s.notes.append("The live preview link couldn't be made, so SafeRun clicked through the app itself.")
-            if url:
-                await s.emit({"type": "preview", "url": url, "port": port})
-                await s.stage("run", "running", 'It\'s running. Try it, then press "I\'m done".')
+    if plan.get("static"):
+        s.notes.append("This is a plain web page with nothing to install. SafeRun opened its pages, but scripts "
+                       "on them only run in your browser during the live preview.")
+    done, code = f"{WORK}/run.done", f"{WORK}/run.rc"
+    if plan.get("kind") == "web" and plan.get("port"):
+        s.env["PORT"] = str(plan["port"])
+        before = await _listening(s)
+        await s.background(_keep_code(start, code), log, done, f"{WORK}/run.out")
+        found: list[int] = []
 
-                async def stopped() -> bool:
-                    return bool(stop and stop.is_set())
-                if not await watch_until(watcher, stopped, RUN_LIMIT_S):
-                    s.notes.append(f"Nobody pressed \"I'm done\" within {RUN_LIMIT_S // 60} minutes, so SafeRun finished the check by itself.")
-                # Whatever the person did or didn't click, also click through it once, so code
-                # that only misbehaves on a click is still caught.
-                await s.stage("run", "running", "Clicking through it once more like a first-time visitor")
-                await exercise(s, port)
-                await watch_until(watcher, _never, 6)
-            else:
-                await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
-                await exercise(s, port)
-                await watch_until(watcher, _never, 6)
-            run_completed = True
+        async def up_or_over() -> bool:
+            # Apps often pick their own port, so take any new one, preferring the expected port.
+            ports = await _listening(s) - before
+            if ports:
+                found[:] = [plan["port"] if plan["port"] in ports else min(ports)]
+            return bool(ports) or await _exists(s, done)
+        await watch_until(watcher, up_or_over, START_LIMIT_S)
+        if found:
+            port = plan["port"] = found[0]
+            await _use_app(s, watcher, port, interactive=interactive, stop=stop)
+            if s.visits and not any(200 <= v.get("status", 0) < 500 for v in s.visits):
+                run_completed = False
+                last = await _last_line(s)
+                s.notes.append("The app opened, but every page SafeRun tried failed with a server error, so it couldn't "
+                               "really be tried. It may need a database, settings or a build step."
+                               + (f" Its last message: {last}" if last else ""))
         else:
             run_completed = False
-            s.notes.append("The app started but never opened its web page within 45 seconds, so SafeRun "
-                           "couldn't try it. It may need a database, an API key or another start command. "
-                           "Only its start-up was watched.")
+            last = await _last_line(s)
+            stopped_early = await _exists(s, done)
+            s.notes.append(("The app stopped before it opened a web page" if stopped_early else
+                            f"The app started but didn't open a web page within {START_LIMIT_S} seconds")
+                           + ", so SafeRun couldn't try it. It may need a database, an API key, a build step or "
+                           "another start command. Only its start-up was watched."
+                           + (f" Its last message: {last}" if last else ""))
     else:
         command = plan.get("try") or start
-        await s.background(command, log, f"{WORK}/run.done", f"{WORK}/run.out")
-        run_completed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/run.done"), CLI_LIMIT_S)
-        if not run_completed:
+        before = await _listening(s)
+        # No keyboard input: a program that asks a question gets an empty answer instead of hanging.
+        await s.background(_keep_code(command, code) + " </dev/null", log, done, f"{WORK}/run.out")
+        served: list[int] = []
+
+        async def over_or_serving() -> bool:
+            if await _exists(s, done):
+                return True
+            served[:] = sorted(await _listening(s) - before)
+            return bool(served)
+        finished = await watch_until(watcher, over_or_serving, CLI_LIMIT_S)
+        if served:  # a command that turns out to be a web server, such as http-server
+            plan.update({"kind": "web", "port": served[0], "start": command})
+            await _use_app(s, watcher, served[0], interactive=interactive, stop=stop)
+        elif not finished:
+            run_completed = False
             s.notes.append(f"It was still running after {CLI_LIMIT_S} seconds (it may be waiting for input), "
                            "so SafeRun stopped watching. What it did until then is in the findings.")
+        else:
+            out = (await s.sh(f"cat {WORK}/run.out 2>/dev/null | head -c 4000")).output
+            problem = re.search(r"^(?:Couldn't load it|Couldn't import \S+|The package isn't installed).*$", out, re.M)
+            if problem and not re.search(r"^(?:Loaded|Imported) ", out, re.M):
+                run_completed = False
+                name = (s.facts.get("node") or {}).get("name") or ""
+                s.notes.append(f"SafeRun couldn't load the package, so only its installation was watched. "
+                               f"{problem.group(0)[:200]}" + (f". Source code often needs a build step first. "
+                               f"If it's published, check npm:{name} instead." if s.target.kind == "github" and name else ""))
     await s.stage("run", "done")
     return run_completed
+
+
+START_LIMIT_S = 45
+
+
+def _keep_code(command: str, path: str) -> str:
+    return f"{{ ( {command} ); echo $? > {path}; }}"
+
+
+async def _use_app(s: Session, watcher: "Watcher", port: int, *, interactive: bool, stop: asyncio.Event | None) -> None:
+    url = None
+    if interactive:
+        try:
+            url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
+        except Exception:  # noqa: BLE001 - the check still runs without a preview
+            s.notes.append("The live preview link couldn't be made, so SafeRun clicked through the app itself.")
+    if url:
+        await s.emit({"type": "preview", "url": url, "port": port})
+        await s.stage("run", "running", 'It\'s running. Try it, then press "I\'m done".')
+
+        async def stopped() -> bool:
+            return bool(stop and stop.is_set())
+        if not await watch_until(watcher, stopped, RUN_LIMIT_S):
+            s.notes.append(f"Nobody pressed \"I'm done\" within {RUN_LIMIT_S // 60} minutes, so SafeRun finished the check by itself.")
+        # Whatever the person did or didn't click, also click through it once, so code
+        # that only misbehaves on a click is still caught.
+        await s.stage("run", "running", "Clicking through it once more like a first-time visitor")
+    else:
+        await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
+    await exercise(s, port)
+    await watch_until(watcher, _never, 6)
+
+
+async def _last_line(s: Session) -> str:
+    """The most telling line of what the app printed: its error if there is one, else the last line."""
+    out = (await s.sh(f"tail -c 4000 {WORK}/run.out 2>/dev/null")).output
+    lines = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).strip() for line in out.splitlines()]
+    lines = [line for line in lines if line and not line.startswith(("npm error", "at ", "Node.js v", "^", "}"))]
+    named = [line for line in lines if re.match(r"^([\w.]+\.)?\w*(Error|Exception)\b.*:", line)]
+    if named:
+        return named[-1][:200]
+    errors = [line for line in lines if re.search(r"(error|cannot find|not found|missing|refused|required)", line, re.I)]
+    return (errors or lines or [""])[-1][:200]
 
 
 async def _never() -> bool:
@@ -796,6 +923,7 @@ async def suspect_files(s: Session, before: dict, limit: int = 8) -> dict[str, s
                 path = match.group(1).replace("<project>/", "")
                 if not path.startswith(("/", "~", "..")) and ".." not in path:
                     paths.append(path)
+    paths += [p for p in (before.get("plan") or {}).get("files") or [] if not p.startswith("/") and ".." not in p]
     paths += ["package.json", "setup.py", "pyproject.toml"]
     files: dict[str, str] = {}
     for path in dict.fromkeys(paths):
@@ -877,27 +1005,28 @@ def app_works(s: Session) -> dict | None:
 
 
 def default_plan(s: Session) -> dict:
-    """Used when the AI isn't available: npm start for web apps, a script's --help for CLIs."""
-    import re
-
-    if '"start"' in s.manifests:
-        return {"kind": "web", "install": [], "start": "npm start", "port": 3000, "try": ""}
-    script = re.search(r"\[project\.scripts\]\s*\n\s*([A-Za-z0-9_.-]+)\s*=", s.manifests)
-    if script:
-        sample = "sample.csv" if "sample.csv" in s.listing else "--help"
-        return {"kind": "cli", "install": [], "start": "", "port": None,
-                "try": f". ~/.venv-saferun/bin/activate && {script.group(1)} {sample}"}
-    return {"kind": "cli", "install": [], "start": "", "port": None, "try": ""}
+    """How to start it, worked out from its files without the AI. Empty if we can't tell."""
+    return starting.plan(s.facts, kind=s.target.kind, work=WORK, project=s.project, name=s.target.name,
+                         readme=s.readme)
 
 
 async def _exists(s: Session, path: str) -> bool:
     return (await s.sh(f"[ -e {path} ] && echo y || echo n")).output.strip() == "y"
 
 
-async def _port_open(s: Session, port: int) -> bool:
-    out = (await s.sh(f"(command -v ss >/dev/null && ss -ltn | grep -q ':{port} ') && echo y || "
-                      f"(python3 -c 'import socket;socket.create_connection((\"127.0.0.1\",{port}),1)' 2>/dev/null && echo y) || echo n")).output
-    return "y" in out
+LISTENING = ("import re\n"
+             "for f in ('/proc/net/tcp','/proc/net/tcp6'):\n"
+             "    try: rows=open(f).read().splitlines()[1:]\n"
+             "    except OSError: continue\n"
+             "    for r in rows:\n"
+             "        c=r.split()\n"
+             "        if c[3]=='0A': print(int(c[1].rsplit(':',1)[1],16))\n")
+
+
+async def _listening(s: Session) -> set[int]:
+    """Ports something in the sandbox is listening on, without connecting to any of them."""
+    out = (await s.sh(f"python3 -c {shlex.quote(LISTENING)}")).output
+    return {int(p) for p in out.split() if p.isdigit()} - {PROXY_PORT, 53, 80, 443, 9229}   # 9229: Node's debugger
 
 
 async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, started: float,

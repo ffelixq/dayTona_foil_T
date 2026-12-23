@@ -69,6 +69,8 @@ def main() -> None:
                 queue.insert(0, target.split("#")[0] + "?" + urllib.parse.urlencode(form["fields"]))
         for href in page.links:
             joined = urllib.parse.urlsplit(urllib.parse.urljoin(base + path, href))
+            if joined.path.rstrip("/").rsplit("/", 1)[-1].startswith("."):
+                continue  # a file listing can link to hidden files such as .env; a visitor wouldn't open those
             if joined.netloc == f"127.0.0.1:{port}" and joined.scheme == "http":
                 queue.append(joined.path + (f"?{joined.query}" if joined.query else ""))
     print(json.dumps(visits))

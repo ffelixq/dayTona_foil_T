@@ -48,6 +48,12 @@ SENSITIVE = re.compile(
 LOCAL_HOSTS = ("127.", "0.0.0.0", "::1", "::ffff:127.")
 
 
+# Names that suggest a secret in someone's home folder say nothing inside a project: "seed.ts" fills a
+# database and "password.js" checks one. In there, only files that hold real keys count.
+PROJECT_SECRET = re.compile(r"(/\.env($|\.(?!example|sample|template|dist)[\w.-]+$)|/\.(npmrc|pypirc|netrc)$|/id_(rsa|ed25519)$)", re.I)
+TRAP_PORTS = ("53", "80", "443", "8899")
+
+
 def unescape(value: str) -> str:
     """Undo strace's C-style escaping well enough to search for canaries."""
     def repl(match: re.Match) -> str:
@@ -161,7 +167,7 @@ class TraceParser:
         bait = self._bait_for(path)
         if self._own_config(pid, path):
             return None
-        sensitive = bool(bait) or bool(SENSITIVE.search(path))
+        sensitive = bool(bait) or ("O_DIRECTORY" not in args and self._is_sensitive(path))
         if not sensitive and self._is_noise(path):
             return None
         if not sensitive and not writing:
@@ -177,6 +183,8 @@ class TraceParser:
     def _connect(self, pid: str, time: str, args: str, ok: bool, retinfo: str) -> dict | None:
         inet = INET.search(args)
         if inet:
+            if re.match(r"\d+<UDP", args) and inet["port"] != "53":
+                return None  # connecting a UDP socket sends nothing (Flask does it to learn its own address)
             host = inet["ip4"] or inet["ip6"]
             port = int(inet["port"])
             in_progress = "EINPROGRESS" in retinfo
@@ -204,6 +212,8 @@ class TraceParser:
                 self._mark_leaks(event, name)
                 return event
         event = self._base(pid, time, "send", remote, True, bytes=len(payload), preview=_printable(payload)[:160])
+        if remote.startswith(LOCAL_HOSTS) and remote.rsplit(":", 1)[-1] not in TRAP_PORTS:
+            return None  # an app answering its own visitor; nothing leaves the machine
         self._mark_leaks(event, payload)
         if not event["leaks"] and remote.startswith(LOCAL_HOSTS) and "127.0.0.1:53" not in remote:
             return None  # chatter with our own local proxy is reported by the proxy log instead
@@ -218,7 +228,7 @@ class TraceParser:
             return None
         bait = self._bait_for(path)
         return self._base(pid, time, "file_delete", self.display_path(path), ok, bait=bait,
-                          sensitive=bool(bait) or bool(SENSITIVE.search(path)), path=path)
+                          sensitive=bool(bait) or self._is_sensitive(path), path=path)
 
     # ------------------------------------------------------------------ helpers
 
@@ -228,11 +238,17 @@ class TraceParser:
         bait = self.kit.by_path().get(path)
         return bait.key if bait else None
 
+    def _is_sensitive(self, path: str) -> bool:
+        inside = self.project and path.startswith(self.project.rstrip("/") + "/")
+        if inside or any(part in path for part in ("/node_modules/", "/site-packages/", "/.venv-saferun/")):
+            return bool(PROJECT_SECRET.search(path))
+        return bool(SENSITIVE.search(path))
+
     def _own_config(self, pid: str, path: str) -> bool:
         """npm reading ~/.npmrc or pip reading pip.conf is the package manager doing its job."""
         program = self._programs.get(pid, "")
         name = path.rsplit("/", 1)[-1]
-        if name == ".npmrc" and re.search(r"(^|/|\s)npm(-cli\.js)?(\s|$)", program):
+        if name == ".npmrc" and re.search(r"(^|/|\s)(npm|npx|pnpm|yarn|corepack)(-cli\.js|\.c?js)?(\s|$)", program):
             return True
         if name in (".pypirc", "pip.conf") and re.search(r"(^|/|\s)pip3?(\s|$)|-m pip", program):
             return True
