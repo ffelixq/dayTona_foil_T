@@ -147,11 +147,14 @@ class SafeRun:
             return Result(target, "running", "the check is still running", scan=scan)
         report = answer.get("report")
         if not isinstance(report, dict):
-            return Result(target, "unchecked", "the sandbox check stopped before it finished", scan=scan)
+            why = clean(answer.get("error") or "", 300) or "the sandbox check stopped before it finished"
+            return Result(target, "unchecked", why, scan=scan)
         findings = [clean(f.get("title")) for f in report.get("findings") or []
                     if isinstance(f, dict) and f.get("severity") in ("malicious", "suspicious")][:6]
         state = STATES.get(report.get("status"), "unchecked")
-        reason = "" if state != "unchecked" else "SafeRun couldn't download it or run it fully, so there is no result"
+        notes = [clean(n, 300) for n in report.get("notes") or [] if isinstance(n, str)]
+        reason = "" if state != "unchecked" else (notes[0] if notes else
+                                                    "SafeRun couldn't download it or run it fully, so there is no result")
         read = report.get("instructions") or {}
         concerns = [clean(c.get("quote"), 200) for c in read.get("concerns") or [] if isinstance(c, dict)][:4]
         if state == "clear" and read.get("files") and not read.get("reviewed"):

@@ -103,7 +103,7 @@ class FakeSafeRun:
             def do_GET(self):
                 if getattr(outer, "lost", False):
                     return self.reply(404, {"detail": "SafeRun doesn't know that check."})
-                self.reply(200, {"done": True, "report": outer.report})
+                self.reply(200, {"done": True, "report": outer.report, "error": getattr(outer, "error", None)})
 
             def log_message(self, *args):
                 pass
@@ -173,6 +173,25 @@ def test_check_lost_in_a_restart_asks(tmp_path, fake):
     fake.lost = True
     out = bash(tmp_path, fake.url, "npm install x")
     assert out["permissionDecision"] == "ask" and "restarted" in out["permissionDecisionReason"]
+
+
+def test_check_that_failed_asks_and_says_why(tmp_path, fake):
+    fake.report, fake.error = None, "The sandbox service is full right now, so nothing was run."
+    out = bash(tmp_path, fake.url, "npm install x")
+    assert out["permissionDecision"] == "ask" and "full right now" in out["permissionDecisionReason"]
+
+
+def test_unfinished_check_asks_with_its_reason(tmp_path, fake):
+    fake.report = {"status": "incomplete", "findings": [], "notes": [
+        "Couldn't download it: npm has no package with that name. Check the spelling."]}
+    out = bash(tmp_path, fake.url, "npm install x")
+    assert out["permissionDecision"] == "ask" and "no package with that name" in out["permissionDecisionReason"]
+
+
+def test_site_down_asks(tmp_path, fake):
+    fake.http.shutdown(); fake.http.server_close()
+    out = bash(tmp_path, fake.url, "npm install x")
+    assert out["permissionDecision"] == "ask"
 
 
 def test_ordinary_command_makes_no_request(tmp_path, fake):

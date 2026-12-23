@@ -35,6 +35,11 @@ function showVerdict(r) {
   for (const f of (r.findings || []).filter((f) => f.severity !== "info").slice(0, 6)) {
     const li = document.createElement("li"); li.textContent = f.title; list.append(li);
   }
+  if (r.status === "incomplete") {
+    // Say why there is no verdict, and that it is not an all-clear.
+    for (const n of (r.notes || []).slice(0, 3)) { const li = document.createElement("li"); li.textContent = n; list.append(li); }
+    $("summary").textContent = "SafeRun couldn't finish checking this, so it is not an all-clear. " + ($("summary").textContent || "");
+  }
   const risky = ["malicious", "suspicious"].includes(r.status);
   $("download").disabled = false;
   $("download").textContent = risky ? "Download anyway (not recommended)" : r.status === "safe" ? "Download" : "Download anyway";
@@ -56,23 +61,34 @@ async function main() {
   $("file").textContent = params.get("name") ? `Checking ${params.get("name").split(/[\\/]/).pop()}` : "Checking your download";
   if (!checkable(url)) return fail("This isn't a download SafeRun knows how to check.");
   const { server = DEFAULT_SERVER } = await chrome.storage.sync.get("server");
-  let res, body;
+  let res, body = {};
   try {
     res = await fetch(`${server}/api/scans`, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target: url, interactive: false }) });
-    body = await res.json();
   } catch {
-    return fail(`Couldn't reach SafeRun at ${server}. Is it running? You can change the address in the extension's settings.`);
+    return fail(navigator.onLine === false
+      ? "You seem to be offline, so SafeRun couldn't check this download. Check your internet connection, then reload this tab."
+      : `Couldn't reach SafeRun at ${server}. Check your internet connection and reload this tab. You can change the address in the extension's settings.`);
   }
-  if (!res.ok) return fail(body.detail || "SafeRun refused the check.");
+  try { body = await res.json(); } catch { /* the host's own error page */ }
+  if (!res.ok) {
+    if (typeof body.detail === "string") return fail(body.detail);
+    if ([502, 503, 504].includes(res.status)) return fail("SafeRun is waking up or restarting. Wait about 30 seconds, then reload this tab.");
+    return fail(`SafeRun couldn't start the check (error ${res.status}). Reload this tab to try again.`);
+  }
   $("report").href = `${server}/?scan=${body.id}`; $("report").hidden = false;
   const source = new EventSource(`${server}/api/scans/${body.id}/events`);
+  source.onopen = () => { if (!done) $("error").textContent = ""; };
   source.onerror = async () => {
     // EventSource retries by itself; a check the server no longer knows was lost in a restart.
     const status = await fetch(`${server}/api/scans/${body.id}`).then((r) => r.status).catch(() => 0);
     if (status === 404 && !done) {
       source.close();
       fail("The check was lost because SafeRun restarted, so there is no verdict. Reload this tab to check it again.");
+    } else if (!done) {
+      $("error").textContent = navigator.onLine === false
+        ? "You're offline. The check keeps running; this tab catches up when your internet is back."
+        : "Lost the connection to SafeRun. Reconnecting…";
     }
   };
   source.onmessage = (m) => {
@@ -83,7 +99,10 @@ async function main() {
     else if (msg.type === "verdict") showVerdict(msg.report);
     else if (msg.type === "cleanup") $("cleanup").textContent = msg.status === "deleted" ? "The sandbox has been deleted." : `Sandbox cleanup: ${msg.status}`;
     else if (msg.type === "error") $("error").textContent = msg.message;
-    else if (msg.type === "end") { source.close(); if (!done) fail("The check ended without a verdict."); }
+    else if (msg.type === "end") {
+      source.close();
+      if (!done) fail(`${$("error").textContent || "The check ended without a verdict."} Reload this tab to check it again.`);
+    }
   };
 }
 

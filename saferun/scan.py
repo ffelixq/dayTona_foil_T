@@ -53,6 +53,7 @@ class Box(Protocol):
     async def start_background(self, command: str, *, session: str | None = None) -> tuple[str, str]: ...
     async def set_network(self, mode: str) -> None: ...
     async def preview_url(self, port: int, seconds: int = 3600) -> str: ...
+    async def download(self, path: str) -> bytes: ...
 
 
 @dataclass
@@ -72,6 +73,7 @@ class Session:
     proxy_offset: int = 0
     proxy_id: int = 1
     notes: list[str] = field(default_factory=list)
+    fetch_error: str = ""
     timings: dict[str, float] = field(default_factory=dict)
     readme: str = ""
     manifests: str = ""
@@ -209,24 +211,71 @@ async def plant_bait(s: Session) -> None:
 
 # ---------------------------------------------------------------------- fetch
 
+MAX_PROJECT_MB = 300
+
+
+def fetch_problem(kind: str, output: str, version: str | None = None) -> str:
+    """Turn a failed download's output into a plain reason and what to do next."""
+    o = (output or "").lower()
+    if kind == "github":
+        if "remote branch" in o and "not found" in o:
+            return (f"Couldn't download it: the repository has no branch or tag called \"{version}\". "
+                    "Check the spelling, or paste the repository's main page link.")
+        if "repository not found" in o or "could not read username" in o or "authentication" in o:
+            return ("Couldn't download it: that GitHub repository doesn't exist or is private. "
+                    "SafeRun can only check public repositories. Check the link opens without signing in.")
+        if "timed out" in o or "timeout" in o:
+            return "Couldn't download it in time. The repository may be very large. Try a smaller repository."
+        return "Couldn't download it from GitHub. Check the link is public and try again in a minute."
+    if "notarget" in o or "could not find a version" in o and version:
+        return f"Couldn't download it: version {version} doesn't exist. Check the version, or leave it out."
+    if "404" in o or "no matching distribution" in o or "not found" in o or "could not find" in o:
+        what = "npm" if kind == "npm" else "PyPI"
+        ver = f" version {version}" if version else ""
+        return f"Couldn't download it: {what} has no package with that name{ver}. Check the spelling."
+    return f"Couldn't download it from {'npm' if kind == 'npm' else 'PyPI'}. Try again in a minute."
+
+
 async def fetch(s: Session) -> bool:
     t, p = s.target, shlex.quote(s.project)
     if t.kind == "github":
         ref = f"--branch {shlex.quote(t.version)} " if t.version else ""
-        result = await s.sh(f"git clone --depth 1 {ref}{shlex.quote(t.url.split('/tree/')[0])}.git {p}", timeout=120)
+        result = await s.sh(f"GIT_TERMINAL_PROMPT=0 timeout 110 git clone --depth 1 --single-branch {ref}"
+                            f"{shlex.quote(t.url.split('/tree/')[0])}.git {p} 2>&1", timeout=120)
         if result.exit_code != 0:
+            out = result.output + (" timed out" if result.exit_code == 124 else "")
+            s.fetch_error = fetch_problem("github", out, t.version)
+            return False
+        size = (await s.sh(f"du -sm {p} 2>/dev/null | cut -f1")).output.strip()
+        if size.isdigit() and int(size) > MAX_PROJECT_MB:
+            s.fetch_error = (f"It's too big to check: about {size} MB, and SafeRun's limit is {MAX_PROJECT_MB} MB. "
+                             "Nothing was run. Try a smaller repository or a single package.")
             return False
     elif t.kind == "npm":
         spec = shlex.quote(t.name + (f"@{t.version}" if t.version else ""))
-        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --silent >/tmp/pack.txt 2>&1 && "
-                            f"tar xzf $(tail -1 /tmp/pack.txt) --strip-components=1 && rm -f *.tgz", timeout=120)
+        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error >/tmp/pack.txt 2>&1 && "
+                            f"tar xzf $(tail -1 /tmp/pack.txt) --strip-components=1 && rm -f *.tgz; "
+                            f"rc=$?; cat /tmp/pack.txt; exit $rc", timeout=120)
         if result.exit_code != 0:
+            s.fetch_error = fetch_problem("npm", result.output, t.version)
             return False
     elif t.kind == "pip":
         spec = shlex.quote(t.name + (f"=={t.version}" if t.version else ""))
         result = await s.sh(f"mkdir -p {p}/.saferun-wheels && cd {p} && pip download --no-deps --no-binary :none: "
-                            f"-d .saferun-wheels {spec} -q", timeout=120)
+                            f"-d .saferun-wheels {spec} -q 2>&1", timeout=120)
         if result.exit_code != 0:
+            s.fetch_error = fetch_problem("pip", result.output, t.version)
+            return False
+    elif t.kind == "bundle":  # a fixed version SafeRun made itself; t.url is the fix check's id
+        kept = get_bundle(t.url)
+        if not kept:
+            s.fetch_error = ("The fixed version is no longer kept (SafeRun keeps it for an hour, and a restart "
+                             "clears it). Go back to the original check and press Fix and re-run again.")
+            return False
+        await s.sh(f"mkdir -p {p} {WORK}")
+        await s.box.upload({f"{WORK}/fixed.tgz": kept[1]})
+        if (await s.sh(f"tar xzf {WORK}/fixed.tgz -C {p} --no-same-owner")).exit_code != 0:
+            s.fetch_error = "The fixed version couldn't be unpacked, so nothing was run. Make the fix again."
             return False
     elif t.kind == "local":  # SafeRun's own demo projects, read from this server and uploaded
         root = Path(t.url)
@@ -311,6 +360,14 @@ def install_command(s: Session) -> str:
             ". ~/.venv-saferun/bin/activate && pip install -q --no-index --find-links .saferun-wheels . ; "
             "elif [ -f requirements.txt ]; then python3 -m venv ~/.venv-saferun && . ~/.venv-saferun/bin/activate && "
             "pip install -q --no-index --find-links .saferun-wheels -r requirements.txt; fi; true")
+
+
+INSTALL_RC = f"{WORK}/install.rc"
+
+
+def with_exit_code(command: str) -> str:
+    """Record whether installation itself failed, without hiding what it did before failing."""
+    return f"set -o pipefail; ( set -e; {command.removesuffix('; true')} ); echo $? > {INSTALL_RC}"
 
 
 # ---------------------------------------------------------------------- watching
@@ -459,6 +516,10 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     started = time.monotonic()
     if not await setup_and_fetch(s):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started)
+    if nothing_to_run(s):
+        await s.stage("promise", "failed", NOTHING_TO_RUN)
+        s.notes.append(NOTHING_TO_RUN)
+        return await finish(s, run_completed=False, monitoring_ok=False, started=started)
 
     await s.stage("promise", "running", "Reading what it claims to do")
     promise, promise_ai = await analyst.promise(s.readme, s.manifests)
@@ -479,13 +540,24 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
                         promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai, extra=extra)
 
 
+CODE_FILE = re.compile(r"\.(py|js|mjs|cjs|ts|sh|rb|go|rs|java|php|pl)$|(^|/)(Makefile|Dockerfile)$", re.M)
+NOTHING_TO_RUN = ("There's nothing here SafeRun can run: no package.json, setup.py, pyproject.toml, "
+                  "requirements.txt or code files at the top level. If this is a collection of projects, "
+                  "paste the link to one project's folder or branch instead. Nothing was decided about it.")
+
+
+def nothing_to_run(s: Session) -> bool:
+    return s.target.kind == "github" and not s.manifests.strip() and not CODE_FILE.search(s.listing or "")
+
+
 async def setup_and_fetch(s: Session) -> bool:
     await s.stage("prepare", "running", "Setting up the disposable sandbox")
     await prepare(s)
     await s.stage("prepare", "done")
     await s.stage("fetch", "running", f"Downloading {s.target.label} (nothing runs yet)")
     if not await fetch(s):
-        await s.stage("fetch", "failed", "Couldn't download it. Check the link is public.")
+        await s.stage("fetch", "failed", s.fetch_error or "Couldn't download it. Check the link is public.")
+        s.notes.append(s.fetch_error or "The code couldn't be downloaded, so nothing was run.")
         return False
     await s.stage("fetch", "done")
     return True
@@ -512,11 +584,27 @@ async def lockdown(s: Session, network_ready: bool) -> bool:
 async def install(s: Session, watcher: "Watcher") -> bool:
     await s.stage("install", "running", "Installing it while we watch")
     log = watcher.add("install")
-    await s.background(install_command(s), log, f"{WORK}/install.done", f"{WORK}/install.out")
-    installed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/install.done"), INSTALL_LIMIT_S)
-    await s.stage("install", "done" if installed else "failed",
-                  "" if installed else "Installation didn't finish in time")
-    return installed
+    await s.background(with_exit_code(install_command(s)), log, f"{WORK}/install.done", f"{WORK}/install.out")
+    finished = await watch_until(watcher, lambda: _exists(s, f"{WORK}/install.done"), INSTALL_LIMIT_S)
+    if not finished:
+        why = (f"Installation was still going after {INSTALL_LIMIT_S // 60} minutes, so SafeRun stopped waiting. "
+               "What it did until then is in the findings.")
+        await s.stage("install", "failed", why)
+        s.notes.append(why)
+        return False
+    rc = (await s.sh(f"cat {INSTALL_RC} 2>/dev/null")).output.strip()
+    if rc not in ("", "0"):
+        tail = (await s.sh(f"tail -c 1500 {WORK}/install.out 2>/dev/null")).output.strip().splitlines()
+        noise = ("complete log", "trace-warnings", "Warning:", "npm error code", "npm error path")
+        tail = [line for line in tail if line.strip() and not any(n in line for n in noise)]
+        last = tail[-1].strip()[:160] if tail else ""
+        why = ("Installation failed with an error, so some of its behaviour may not have shown up."
+               + (f" Last message: {last}" if last else ""))
+        await s.stage("install", "failed", why)
+        s.notes.append(why)
+        return False
+    await s.stage("install", "done")
+    return True
 
 
 async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *, interactive: bool,
@@ -533,25 +621,42 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
         await s.background(start, log, f"{WORK}/run.done", f"{WORK}/run.out")
         up = await watch_until(watcher, lambda: _port_open(s, port), 45)
         if up:
+            url = None
             if interactive:
-                url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
+                try:
+                    url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
+                except Exception:  # noqa: BLE001 - the check still runs without a preview
+                    s.notes.append("The live preview link couldn't be made, so SafeRun clicked through the app itself.")
+            if url:
                 await s.emit({"type": "preview", "url": url, "port": port})
                 await s.stage("run", "running", 'It\'s running. Try it, then press "I\'m done".')
 
                 async def stopped() -> bool:
                     return bool(stop and stop.is_set())
-                await watch_until(watcher, stopped, RUN_LIMIT_S)
+                if not await watch_until(watcher, stopped, RUN_LIMIT_S):
+                    s.notes.append(f"Nobody pressed \"I'm done\" within {RUN_LIMIT_S // 60} minutes, so SafeRun finished the check by itself.")
+                # Whatever the person did or didn't click, also click through it once, so code
+                # that only misbehaves on a click is still caught.
+                await s.stage("run", "running", "Clicking through it once more like a first-time visitor")
+                await exercise(s, port)
+                await watch_until(watcher, _never, 6)
             else:
                 await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
                 await exercise(s, port)
                 await watch_until(watcher, _never, 6)
             run_completed = True
         else:
-            s.notes.append("The app didn't open its web page, so we watched its start-up only.")
+            run_completed = False
+            s.notes.append("The app started but never opened its web page within 45 seconds, so SafeRun "
+                           "couldn't try it. It may need a database, an API key or another start command. "
+                           "Only its start-up was watched.")
     else:
         command = plan.get("try") or start
         await s.background(command, log, f"{WORK}/run.done", f"{WORK}/run.out")
-        run_completed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/run.done"), CLI_LIMIT_S) or installed
+        run_completed = await watch_until(watcher, lambda: _exists(s, f"{WORK}/run.done"), CLI_LIMIT_S)
+        if not run_completed:
+            s.notes.append(f"It was still running after {CLI_LIMIT_S} seconds (it may be waiting for input), "
+                           "so SafeRun stopped watching. What it did until then is in the findings.")
     await s.stage("run", "done")
     return run_completed
 
@@ -574,8 +679,46 @@ async def exercise(s: Session, port: int) -> list[dict]:
 
 # ---------------------------------------------------------------------- feature B: fix and prove
 
+BUNDLE_MAX_BYTES = 15 * 1024 * 1024
+BUNDLE_TTL_S = 3600
+BUNDLES: dict[str, tuple[float, str, bytes]] = {}   # fix check id -> (kept at, project name, .tar.gz)
+
+
+def keep_bundle(key: str, name: str, data: bytes) -> None:
+    """Keep a fixed project for an hour, in memory only: a restart forgets it, on purpose."""
+    now = time.time()
+    for old in [k for k, (at, _, _) in BUNDLES.items() if now - at > BUNDLE_TTL_S]:
+        BUNDLES.pop(old, None)
+    while len(BUNDLES) >= 10:
+        BUNDLES.pop(next(iter(BUNDLES)))
+    BUNDLES[key] = (now, name, data)
+
+
+def get_bundle(key: str) -> tuple[str, bytes] | None:
+    kept = BUNDLES.get(key)
+    if not kept or time.time() - kept[0] > BUNDLE_TTL_S:
+        BUNDLES.pop(key, None)
+        return None
+    return kept[1], kept[2]
+
+
+async def snapshot(s: Session) -> bytes | None:
+    """The patched source, taken before anything of it runs (no installed packages, no .git)."""
+    archive = f"{WORK}/fixed.tgz"
+    made = await s.sh(f"mkdir -p {WORK} && cd {shlex.quote(s.project)} && tar czf {archive} --exclude=./.git "
+                      f"--exclude=./node_modules --exclude=./.saferun-wheels . && stat -c %s {archive}", timeout=60)
+    size = made.output.strip().splitlines()[-1] if made.output.strip() else ""
+    if made.exit_code != 0 or not size.isdigit() or int(size) > BUNDLE_MAX_BYTES:
+        return None
+    try:
+        return await s.box.download(archive)
+    except Exception:  # noqa: BLE001 - the fix still gets proven, just without a download
+        return None
+
+
 async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before: dict, *,
-                  network_ready: bool = True, allow_transparent: bool = True) -> dict:
+                  network_ready: bool = True, allow_transparent: bool = True,
+                  keep: Callable[[bytes], None] | None = None) -> dict:
     """Feature B: ask the AI for a minimal patch, apply it in a fresh sandbox and re-run the same
     check with new fake secrets. The report's "fix" block compares before and after."""
     s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
@@ -590,8 +733,11 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
     bad = [f for f in before.get("findings", []) if f.get("severity") in ("malicious", "suspicious")]
     edits, patch_ai = await analyst.patch(files, bad) if files and bad else ([], False)
     if not edits:
-        await s.stage("patch", "failed", "The AI couldn't suggest a safe fix for this one.")
-        s.notes.append("No fix was applied, so there was nothing to prove.")
+        problem = ai_problem(analyst.calls) if not patch_ai else ""
+        why = (f"{problem} So no fix could be made. Try again later." if problem else
+               "The AI couldn't suggest a safe fix for this one, so the original code is still unsafe.")
+        await s.stage("patch", "failed", why)
+        s.notes.append(why + " No fix was applied, so there was nothing to prove.")
         return await finish(s, run_completed=False, monitoring_ok=True, started=started, promise=promise,
                             extra={"fix": {"applied": False, "edits": [], "ai": patch_ai}})
     changed = apply_edits(files, edits)
@@ -613,6 +759,9 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
         shown.append({"path": path, "why": why, "diff": unified(files[path], changed[path], path)})
     await emit({"type": "patch", "edits": shown})
     await s.stage("patch", "done", f"Applied {len(edits)} change(s). Re-running with new fake secrets")
+    bundle = await snapshot(s) if keep else None
+    if bundle:
+        keep(bundle)
 
     if not await lockdown(s, network_ready):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise)
@@ -628,7 +777,8 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
     if was_web and not (works and works["ok"] == works["total"] > 0):
         comparison["proved"] = False  # the app ran before the fix; it must still run after it
         s.notes.append("The patched app didn't work the way the original did, so the fix isn't proven.")
-    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "app_works": works or
+    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "download": bool(bundle),
+                       "app_works": works or
                        ({"ok": 0, "total": max(1, len(before.get("visits") or []))} if was_web else None)})
     return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started, promise=promise,
                         plan=plan, extra={"fix": comparison})
@@ -704,6 +854,20 @@ def compare(before: dict, after: dict, *, run_completed: bool) -> dict:
             "new": new, "proved": bool(fixed) and not remaining and not new and run_completed}
 
 
+def ai_problem(calls: list[dict]) -> str:
+    """Why the AI couldn't help, in plain words. Empty if it wasn't asked."""
+    reasons = [c.get("reason") or "" for c in calls if not c.get("ok")]
+    if not reasons:
+        return ""
+    if any(r == "not configured" for r in reasons):
+        return "The AI isn't set up on this server."
+    if any(r in ("HTTP 401", "HTTP 403") for r in reasons):
+        return "The AI service rejected SafeRun's key (the site owner needs to replace it)."
+    if any(r == "HTTP 429" for r in reasons):
+        return "The AI's free allowance is used up for now."
+    return "The AI service didn't answer properly."
+
+
 def app_works(s: Session) -> dict | None:
     visits = getattr(s, "visits", None)
     if not visits:
@@ -744,6 +908,11 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
     verdict = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitoring_ok, labels=labels)
     report = verdict.as_dict()
     explanation, explained_ai = await s.analyst.explain(report, promise or {}, s.events)
+    if not explained_ai:
+        problem = ai_problem(s.analyst.calls)
+        if problem:
+            s.notes.append(problem + " The verdict doesn't depend on the AI: SafeRun's own rules decided it, "
+                           "and only the explanation is a simpler, prewritten one.")
     report.update({
         "target": {"kind": s.target.kind, "name": s.target.name, "version": s.target.version, "url": s.target.url},
         "promise": promise, "explanation": explanation, "events": s.events, "notes": s.notes,
@@ -818,6 +987,8 @@ def release_diff(old: dict, new: dict) -> dict:
     added.sort(key=lambda x: order[x["level"]])
     removed.sort(key=lambda x: order[x["level"]])
     worse = any(x["level"] != "info" for x in added)
+    unfinished = "incomplete" in (old.get("status"), new.get("status"))
+    verdict = ("riskier" if worse else "incomplete" if unfinished else
+               "safer" if any(x["level"] != "info" for x in removed) else "same")
     return {"old_status": old.get("status"), "new_status": new.get("status"), "added": added, "removed": removed,
-            "same": len([k for k in b if k in a]), "verdict": "riskier" if worse else
-            ("safer" if any(x["level"] != "info" for x in removed) else "same")}
+            "same": len([k for k in b if k in a]), "verdict": verdict}
