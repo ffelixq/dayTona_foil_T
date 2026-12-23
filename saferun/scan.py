@@ -769,6 +769,10 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
                 s.notes.append(f"SafeRun couldn't load the package, so only its installation was watched. "
                                f"{problem.group(0)[:200]}" + (f". Source code often needs a build step first. "
                                f"If it's published, check npm:{name} instead." if s.target.kind == "github" and name else ""))
+            elif (await s.sh(f"cat {code} 2>/dev/null")).output.strip() not in ("", "0"):
+                last = await _last_line(s)
+                s.notes.append("The command SafeRun tried ended with an error, so it may do more with real input."
+                               + (f" Its last message: {last}" if last else ""))
     await s.stage("run", "done")
     return run_completed
 

@@ -22,11 +22,11 @@ def plan(facts: dict, *, kind: str, work: str, project: str, name: str = "", rea
     if kind == "pip":
         load = f"python3 {work}/load.py {shlex.quote(project)} {shlex.quote(name)}"
         scripts = wheel.get("scripts") or []
-        return _cli(load, _example(scripts, readme, lambda s: s))
+        return _cli(load, _example(scripts, readme, lambda s: s, []))
     if kind == "npm" and node:
-        return _node_package(node, work, project, readme)
+        return _node_package(node, work, project, readme, facts.get("files") or [])
     if node:
-        found = _node_app(node) or _node_package(node, work, project, readme)
+        found = _node_app(node) or _node_package(node, work, project, readme, facts.get("files") or [])
         if found:
             return found
     found = _python(facts, python, work, project, readme)
@@ -82,10 +82,10 @@ def _scripts_in(command: str) -> list[str]:
     return [m for m in re.findall(r"(?:^|\s)([\w./-]+\.(?:js|cjs|mjs|ts))(?=\s|$)", command) if ".." not in m][:3]
 
 
-def _node_package(node: dict, work: str, project: str, readme: str) -> dict:
+def _node_package(node: dict, work: str, project: str, readme: str, files: list[str]) -> dict:
     load = f"node {work}/load.js {shlex.quote(project)} {shlex.quote(node['name'])}" if node["library"] else None
     bins = {n: p for n, p in node["bin"].items() if ".." not in p}
-    example = _example(list(bins), readme, lambda n: f"node {shlex.quote(bins[n])}")
+    example = _example(list(bins), readme, lambda n: f"node {shlex.quote(bins[n])}", files)
     if not load and not example:
         return {}
     return _cli(load, example, files=[p.removeprefix("./") for p in list(bins.values())[:1]])
@@ -113,7 +113,7 @@ def _python(facts: dict, python: dict, work: str, project: str, readme: str) -> 
                 "gradio": f"GRADIO_SERVER_NAME=0.0.0.0 GRADIO_SERVER_PORT={PORT} GRADIO_ANALYTICS_ENABLED=False python {quoted}",
             }[app["kind"]], [path])
     if python.get("package"):
-        example = _example(python.get("scripts") or [], readme, lambda s: s)
+        example = _example(python.get("scripts") or [], readme, lambda s: s, files)
         return _cli(f"python3 {work}/load.py {shlex.quote(project)}", example,
                     files=[f for f in top if f != "setup.py"][:3])
     script = next((f for f in ("main.py", "app.py", "run.py", "cli.py", "server.py") if f in top), None) or (
@@ -121,7 +121,7 @@ def _python(facts: dict, python: dict, work: str, project: str, readme: str) -> 
     return _cli(f"python {shlex.quote(script)}", files=[script]) if script else {}
 
 
-def _example(scripts: list[str], readme: str, run) -> str | None:
+def _example(scripts: list[str], readme: str, run, files: list[str]) -> str | None:
     """The first command in the README that uses one of the project's own programs, else --help."""
     if not scripts:
         return None
@@ -141,8 +141,16 @@ def _example(scripts: list[str], readme: str, run) -> str | None:
                 continue
             # Prose such as "black is a formatter" isn't a command.
             if words and words[0].lower() not in ("is", "are", "was", "can", "will", "has", "and", "or", "uses", "does", "supports"):
-                return f"{run(first)} {shlex.join(words)}"
+                return f"{run(first)} {shlex.join(_real_file(w, files) for w in words)}"
     return f"{run(scripts[0])} --help"
+
+
+def _real_file(word: str, files: list[str]) -> str:
+    """READMEs say "data.csv" and ship "sample.csv": use the file that is really there."""
+    match = re.fullmatch(r"[\w-]+(\.[a-z]{2,5})", word)
+    if not match or word in files:
+        return word
+    return next((f for f in files if f.endswith(match.group(1))), word)
 
 
 def why_nothing(facts: dict, url: str, branch: str) -> str:
