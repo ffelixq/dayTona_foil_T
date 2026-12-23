@@ -230,7 +230,7 @@ function verdict(r) {
   $("summary").textContent = x.summary || "";
   $("next").textContent = looked ? x.next_step || "" : INCOMPLETE;
   $("ai-note").textContent = r.ai && r.ai.explanation ? "Explained by AI from the evidence. The verdict itself comes from fixed rules."
-    : "Verdict from fixed rules. The AI wasn't available, so this is a standard explanation.";
+    : "Verdict from fixed rules. The AI's explanation couldn't be used, so this is standard wording.";
   const list = $("findings"); list.replaceChildren();
   if (!(r.findings || []).length) list.append(el("li", null, r.status === "safe" ? "Nothing worth flagging." : "SafeRun didn't see enough to judge it."));
   for (const f of r.findings || []) {
