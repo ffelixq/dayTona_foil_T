@@ -8,7 +8,7 @@ Built for **ForgeHacks December 2026**, AI + Cybersecurity track.
 
 Developers run code from strangers every day: `npm install`, `pip install`, "clone this repo and run it". A single postinstall script can read your `.env`, `~/.ssh/id_rsa` or `~/.aws/credentials` and upload them. Static scanners read the code; SafeRun watches what the code actually *does*, with bait it can't tell apart from the real thing.
 
-## Four features, one flow
+## Five features, one flow
 
 | | Feature | What you see |
 |---|---|---|
@@ -16,6 +16,7 @@ Developers run code from strangers every day: `npm install`, `pip install`, "clo
 | B | **Detect, fix, prove** | One click: the AI writes the smallest patch that removes what was caught. SafeRun applies it in a *new* sandbox with *new* fake secrets, repeats the test, and shows before and after: what no longer happens, what still does, and whether the app still works. |
 | C | **Release watch** | Compare two versions of the same package. Each runs in its own sandbox with the same bait and the same clicks, and SafeRun lists the behaviour that is new in the update. Catches the "1.1.0 was fine, 1.2.0 got hijacked" attack. |
 | D | **Check before you download** | A Chrome extension. Click "Download ZIP" on GitHub, or an npm or PyPI file, and the extension holds the download before it reaches your Downloads folder. SafeRun runs it in a sandbox and clicks through it by itself, then shows the verdict with "Download anyway" or "Cancel". Other file types download normally and the extension marks them "not checked", never "safe". |
+| E | **Guard your AI assistant** | A Claude Code plugin. When Claude tries to clone a repo, install a package or use a skill, the command is held until SafeRun has tested it. Malicious code is blocked, and anything suspicious or not checked is put to you. Other AI apps can use the same check through an MCP connector. |
 
 Every verdict also compares **what the README promises** with what the code did ("Says it works offline; tried to contact 2 hosts").
 
@@ -71,15 +72,47 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 | Setting | Meaning |
 |---|---|
 | `DAYTONA_API_KEY` | Daytona key with `write:sandboxes` and `delete:sandboxes` |
-| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Any OpenAI-compatible endpoint; defaults to GroqCloud `openai/gpt-oss-120b`, falling back to `llama-3.3-70b-versatile` |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Any OpenAI-compatible endpoint; defaults to GroqCloud `openai/gpt-oss-120b`, falling back to `openai/gpt-oss-20b` |
 | `SAFERUN_LIVE` | `true` to create real sandboxes |
-| `SAFERUN_MAX_RUNNING`, `SAFERUN_PER_IP_PER_HOUR` | Limits |
+| `SAFERUN_MAX_RUNNING`, `SAFERUN_PER_IP_PER_HOUR`, `SAFERUN_PER_DAY` | Limits: checks at once, per visitor per hour, and for the whole site per day |
+| `SAFERUN_PROXY_HOPS` | Behind a host's proxy, set to `1` so limits use the visitor's real address |
 | `SAFERUN_DISABLED` | Kill switch |
 | `SAFERUN_RECORD_DIR` | Save finished runs for replay |
 
 **Browser extension (feature D):** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and pick the `extension/` folder. It talks to `http://localhost:8000` by default; change it in the extension's settings for a hosted SafeRun. To try it, click "Download sunny-weather.zip" under the demos on the SafeRun page.
 
-Tests: `pytest -q` (78 tests, including a real `strace` run when available).
+**Claude Code guard (feature E):** with SafeRun running, type this in Claude Code, then see [claude-plugin/README.md](claude-plugin/README.md) for other AI apps and for what the guard can't see.
+
+```
+/plugin install saferun --marketplace ffelixq/daytona_foil_t
+```
+
+Tests: `pytest -q` (130 tests, including a real `strace` run when available).
+
+## Host it on Railway
+
+`railway.json` builds the Dockerfile and checks `/api/config` before switching traffic over.
+
+1. Sign in at railway.com with GitHub, choose **New Project → Deploy from GitHub repo**, and pick this repository.
+2. In the service's **Settings → Source**, choose the branch to deploy.
+3. In **Variables**, add `DAYTONA_API_KEY` and `LLM_API_KEY`. Everything else has a safe default in the Dockerfile.
+4. In **Settings → Networking**, press **Generate Domain** to get the public `….up.railway.app` address.
+
+Measured costs: SafeRun idles at about 50 MB of memory and 0.2% of one CPU, and a live check peaks near 140 MB. That is roughly USD 0.50 to 1.50 a month of Railway usage when running all day, inside the free plan's USD 5. Railway replaces the visitor address headers at its edge, and SafeRun reads them automatically there, so the per-visitor limits can't be dodged by faking an address.
+
+## Host it free on Render
+
+`render.yaml` sets up a free Render web service from the Dockerfile. No card is needed.
+
+1. Sign up at render.com with GitHub, then choose **New → Blueprint** and pick this repository and branch.
+2. Render reads `render.yaml` and asks for `DAYTONA_API_KEY` and `LLM_API_KEY`. Paste them there, and nowhere else.
+3. Press **Apply**. The first build takes a few minutes, and the site appears at `https://saferun-….onrender.com`.
+
+What to expect on the free plan:
+- The service sleeps after 15 minutes without visitors, and the first visit after that takes about a minute.
+- Running checks live in memory, so a restart mid-check loses that check. Its Daytona sandbox still deletes itself, because every sandbox has a 30-minute time limit.
+- Strangers can't drain your Daytona and Groq allowance. Each visitor gets 4 checks an hour, 2 can run at once, and the whole site stops at 25 checks a day, which keeps Groq's free daily AI allowance from running out (the Dockerfile defaults, used on any host). `SAFERUN_DISABLED=true` pauses checks without redeploying.
+- Memory: SafeRun idles near 50 MB and peaked near 140 MB during a live check, well under the 512 MB limit.
 
 ## Demo projects
 
@@ -108,6 +141,7 @@ saferun/
   inbox/            scripts copied into each sandbox (traffic trap, CA setup, app clicker)
 web/                the page
 extension/          Chrome extension: holds checkable downloads until SafeRun has a verdict
+claude-plugin/      Claude Code guard and the MCP connector for other AI apps
 replays/            recorded runs shown in replay mode
 ```
 
