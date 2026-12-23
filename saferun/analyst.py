@@ -390,9 +390,12 @@ def template_explanation(verdict: dict, promise: dict) -> dict:
                 "next_step": "Only install it if you trust the author, or pick an alternative.",
                 "cited": findings[0]["evidence"]}
     if status == "safe":
+        own = any("its own .env" in f.get("title", "") for f in findings)
+        watched = ("It read its own .env settings file, as apps do, and sent nothing anywhere. It didn't touch "
+                   "the other fake secrets we planted or contact anything unexpected while we watched." if own else
+                   "It didn't touch the fake secrets we planted or contact anything unexpected while we watched.")
         return {"headline": "No concerns found in this run",
-                "summary": f"It describes itself as: {claims} It didn't touch the fake secrets we planted "
-                           "or contact anything unexpected while we watched.",
+                "summary": f"It describes itself as: {claims} {watched}",
                 "next_step": "This is one short test, not a guarantee. Keep it updated from its official source.",
                 "cited": []}
     return {"headline": "We couldn't finish the check",
@@ -408,11 +411,32 @@ def _clean(value: Any, limit: int) -> str:
 
 
 def _first_sentence(text: str) -> str:
-    for line in (text or "").splitlines():
-        line = line.strip().lstrip("#").strip()
-        if len(line) > 20 and not line.startswith(("[", "!", "<", "`")):
-            return line[:200]
-    return ""
+    """The README's first real sentence: a whole paragraph is joined (sentences wrap across lines),
+    links keep their words, and the result always ends as a sentence."""
+    paragraphs, current, heading = [], [], ""
+    for raw in (text or "").splitlines() + [""]:
+        line = raw.strip()
+        if not line or line.startswith(("#", "```", "|", "---", "===")):
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+            if line.startswith("#") and not heading and len(line.lstrip("#").strip()) > 20:
+                heading = line.lstrip("#").strip()
+            continue
+        current.append(line)
+    for para in paragraphs:
+        para = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", para)                 # images and badges
+        para = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", para)             # [words](link) -> words
+        para = re.sub(r"<[^>]+>", "", para)
+        para = re.sub(r"https?://\S+", "", para)
+        para = re.sub(r"\s+", " ", para).strip()
+        if len(para) <= 20 or para.startswith(("[", "`")):
+            continue
+        sentence = re.split(r"(?<=[.!?])\s", para, maxsplit=1)[0].strip()
+        if len(sentence) > 200:
+            sentence = sentence[:200].rsplit(" ", 1)[0] + "…"
+        return sentence if sentence.endswith((".", "!", "?", "…")) else sentence + "."
+    return (heading[:200] + ".") if heading else ""
 
 
 def _json_block(text: str) -> str:

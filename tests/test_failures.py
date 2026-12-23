@@ -297,3 +297,25 @@ def test_a_trap_that_cannot_listen_is_never_an_all_clear():
         blocker.close()
     assert report["status"] == "incomplete"
     assert any("traffic trap didn't start" in n for n in report["notes"])
+
+
+def test_summary_sentence_survives_wrapped_lines_and_links():
+    from saferun.analyst import _first_sentence
+    readme = ("# todo-react\n\nSample todo app built with React. For the docs, see\n[Understanding frameworks\n"
+              ": React](https://example.org/x).\n")
+    assert _first_sentence(readme) == "Sample todo app built with React."
+    assert _first_sentence("Wraps a sentence\nacross [two lines](https://x.example) without a stop") == \
+        "Wraps a sentence across two lines without a stop."
+
+
+def test_reading_its_own_env_is_described_the_same_everywhere():
+    from saferun.analyst import template_explanation
+    from saferun.verdict import decide
+    events = [{"id": "E1", "kind": "file_read", "ok": True, "bait": "env", "phase": "run",
+               "target": "<project>/.env", "time": "1"}]
+    verdict = decide(events, {"network": "internet"}).as_dict()
+    assert verdict["status"] == "safe"
+    row = next(r for r in verdict["promise_table"] if r["aspect"] == "Your secret files")
+    assert row["observed"] == "Read only its own .env settings file, sent nothing" and row["match"]
+    summary = template_explanation(verdict, {"summary": "A todo app."})["summary"]
+    assert "read its own .env settings file" in summary and "didn't touch the fake secrets" not in summary

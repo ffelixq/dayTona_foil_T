@@ -195,7 +195,8 @@ def decide(events: list[dict], promise: dict | None = None, *, run_completed: bo
         status = "incomplete"
     findings.sort(key=lambda f: -{"malicious": 3, "suspicious": 2, "info": 1}[f.severity])
     table_reads = [e for e in reads if not _own_settings(e, promise, outbound)]
-    return Verdict(status, findings, promise_table(events, promise, table_reads, outbound), coverage)
+    own = [e for e in reads if _own_settings(e, promise, outbound)]
+    return Verdict(status, findings, promise_table(events, promise, table_reads, outbound, own), coverage)
 
 
 def _own_settings(event: dict, promise: dict, outbound: list[dict]) -> bool:
@@ -216,7 +217,8 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
     return out
 
 
-def promise_table(events: list[dict], promise: dict, reads: list[dict], outbound: list[dict]) -> list[dict]:
+def promise_table(events: list[dict], promise: dict, reads: list[dict], outbound: list[dict],
+                  own: list[dict] | None = None) -> list[dict]:
     network = promise.get("network", "unknown")
     hosts = sorted({_host(e) for e in outbound})
     said_network = {"none": "Works offline", "local": "Only talks to your own computer",
@@ -230,7 +232,8 @@ def promise_table(events: list[dict], promise: dict, reads: list[dict], outbound
         {"aspect": "Internet", "promised": said_network, "observed": did_network,
          "match": not hosts or network == "internet"},
         {"aspect": "Your secret files", "promised": "Needs them" if promise.get("reads_secrets") else "Doesn't need them",
-         "observed": (f"Opened {len(reads)} secret file(s)" if reads else "Didn't touch them"),
+         "observed": (f"Opened {len(reads)} secret file(s)" if reads else
+                      "Read only its own .env settings file, sent nothing" if own else "Didn't touch them"),
          "match": bool(promise.get("reads_secrets")) or not reads},
         {"aspect": "Deleting files", "promised": "Deletes files" if promise.get("deletes_files") else "Not mentioned",
          "observed": (f"Deleted {len(deletes)} file(s) outside its folder" if deletes else "Didn't delete your files"),

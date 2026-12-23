@@ -118,7 +118,9 @@ async function ask(path, payload, say = () => {}) {
 // The last check started in this browser, so closing the tab or going back doesn't lose it.
 function remember(last) { try { localStorage.setItem("saferun-last", JSON.stringify(last)); } catch { /* private mode */ } }
 function recall() { try { return JSON.parse(localStorage.getItem("saferun-last")) || {}; } catch { return {}; } }
-const nameOf = (target) => (target || "").replace(/^demo:/, "").replace(/^https?:\/\/(www\.)?github\.com\//, "");
+// Same wording during and after a check: "owner/repo branch", "left-pad", "tidy-todo".
+const nameOf = (target) => (target || "").replace(/^demo:/, "").replace(/^(npm|pip):/, "")
+  .replace(/^https?:\/\/(www\.)?github\.com\//, "").replace(/\/tree\//, " ").replace(/\/$/, "");
 
 let starting = false;
 async function start(e) {
@@ -502,7 +504,9 @@ function preview({ url }) {
     // Some browsers block a preview inside a page; it still works in its own tab.
     if (/^https?:\/\//.test(url)) label.append(reload, " or ", link("open it in a new tab"));
   };
-  tell(`Live in the sandbox for up to 5 minutes.${config && config.live ? " If Daytona shows a warning page, press Continue there." : ""} Blank or showing an error?`);
+  // Judged from the address, not the config: after a refresh the preview can replay before the config loads.
+  const local = /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url);
+  tell(`Live in the sandbox for up to 5 minutes.${local ? "" : " If Daytona shows a warning page, press Continue there."} Blank or showing an error?`);
   slowFrame = setTimeout(() => { if (!frame.hidden) tell("The app hasn't appeared yet. The check is still watching it. If it stays blank, press \"I'm done\" for the verdict. You can also:"); }, 20000);
   frame.onload = () => clearTimeout(slowFrame);
   $("finish").hidden = false;
@@ -703,6 +707,8 @@ function proof(r) {
   $("proof-note").textContent = "Re-run in a new sandbox with new fake secrets. " +
     (fix.ai ? "Patch written by AI; the before and after verdicts come from fixed rules." : "Patch from the offline test helper, not the AI.");
   proofNext(r);
+  // The result and its next step, not the code changes, are what the person needs to see first.
+  if (!$("fix-live").hidden) show($("proof"));
 }
 
 // ---- Feature C: release watch
