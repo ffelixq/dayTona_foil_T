@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Run untrusted code in a throwaway sandbox full of fake secrets, and see what it really does.">
-<title>SafeRun: see what code really does before you run it</title>
+<title>SafeRun base version: see what code really does</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23d8a468' d='M3 8h26v19H3z'/%3E%3Cpath fill='%231459c7' d='M3 8h13v19H3z'/%3E%3Cpath fill='%23c8102e' d='M14.5 3h3v26h-3z'/%3E%3C/svg%3E">
 <link rel="preload" href="/static/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/style.css">
@@ -15,252 +15,82 @@
     <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path fill="#d8a468" d="M3 8h26v19H3z"/><path fill="#1459c7" d="M3 8h13v19H3z"/><path fill="#c8102e" d="M14.5 3h3v26h-3z"/></svg>
     <span>SafeRun</span>
   </a>
-  <span id="mode" class="mode"></span>
+  <span class="mode">Base version<span id="mode"></span></span>
 </header>
 
 <main>
   <noscript><p class="site-status">SafeRun needs JavaScript to run a check. Turn it on for this site, then reload the page.</p></noscript>
   <p class="site-status" id="site-status" role="status" hidden></p>
+
   <div id="intro">
     <section class="hero">
-      <div class="pitch">
-        <h1>See what code really does before you run it.</h1>
-        <p class="lede">SafeRun opens a repo or package in a throwaway sandbox, cuts off the internet and plants fake secrets. You try the app and watch what it reaches for.</p>
-        <form id="start" class="start" autocomplete="off">
-          <label for="target">Repo or package</label>
-          <div class="row">
-            <input id="target" name="target" placeholder="GitHub link, npm:name or pip:name" required maxlength="300" spellcheck="false" autocapitalize="off">
-            <button type="submit" id="go">Run it safely</button>
-          </div>
-          <p class="error" id="start-error" role="alert"></p>
-          <p class="resume" id="resume" hidden></p>
-          <div class="demos" id="demos"></div>
-        </form>
-      </div>
-
-      <figure class="scan">
-        <div class="scene" id="scene">
-          <!-- What the scanner sees -->
-          <svg class="xray" viewBox="0 0 740 520" aria-hidden="true">
-            <defs>
-              <radialGradient id="x-org"><stop offset="0" stop-color="#ffb04d" stop-opacity=".5"/><stop offset=".8" stop-color="#ff9320" stop-opacity=".7"/><stop offset="1" stop-color="#e06f00" stop-opacity=".9"/></radialGradient>
-              <linearGradient id="x-blu"><stop offset="0" stop-color="#0d4fb8"/><stop offset=".25" stop-color="#3f8cf0" stop-opacity=".75"/><stop offset=".75" stop-color="#3f8cf0" stop-opacity=".75"/><stop offset="1" stop-color="#0d4fb8"/></linearGradient>
-              <linearGradient id="x-den"><stop offset="0" stop-color="#071c4d"/><stop offset=".5" stop-color="#1b4fa8"/><stop offset="1" stop-color="#071c4d"/></linearGradient>
-              <g id="key"><path fill-rule="evenodd" d="M0-28a28 28 0 1 0 0 56a28 28 0 1 0 0-56M0-17a9 9 0 1 1 0 18a9 9 0 1 1 0-18"/><path d="M-7 24H7V78h15v10H7v9h11v10H7v8l-7 7l-7-7z"/></g>
-              <path id="ray" d="M-11-80L0-112L11-80Z"/>
-            </defs>
-            <g class="mix">
-              <path fill="#ff9d3a" opacity=".2" d="M30 100L90 40H710L650 100Z"/>
-              <path fill="#ff9d3a" opacity=".26" d="M650 100L710 40V410L650 470Z"/>
-              <path fill="#ff9d3a" opacity=".15" d="M30 100H650V470H30Z"/>
-              <path fill="#ff9d3a" opacity=".12" d="M90 40H710V410H90Z"/>
-              <path fill="none" stroke="#e58a2b" stroke-width="2.5" opacity=".7" d="M30 100H650V470H30ZM30 100L90 40H710V410L650 470M650 100L710 40M90 40V410H710M90 410L30 470"/>
-              <path fill="#ff9d3a" opacity=".2" d="M315 100H365V470H315Z"/>
-              <path fill="#4aa86a" opacity=".12" d="M410 300H620V430H410Z"/>
-            </g>
-            <!-- the harmless part: a little sun-dial weather station -->
-            <g class="mix">
-              <g transform="translate(505 225)" fill="#ff9320" opacity=".72">
-                <use href="#ray"/><use href="#ray" transform="rotate(36)"/><use href="#ray" transform="rotate(72)"/><use href="#ray" transform="rotate(108)"/><use href="#ray" transform="rotate(144)"/><use href="#ray" transform="rotate(180)"/><use href="#ray" transform="rotate(216)"/><use href="#ray" transform="rotate(252)"/><use href="#ray" transform="rotate(288)"/><use href="#ray" transform="rotate(324)"/>
-              </g>
-              <circle cx="505" cy="225" r="76" fill="url(#x-org)"/>
-              <circle cx="505" cy="225" r="42" fill="none" stroke="#1b6fe0" stroke-width="16" opacity=".75"/>
-              <circle cx="505" cy="225" r="54" fill="none" stroke="#1b6fe0" stroke-width="10" stroke-dasharray="14 14.27" opacity=".8"/>
-              <circle cx="505" cy="225" r="9" fill="#0d4fb8"/>
-              <circle cx="566" cy="272" r="20" fill="none" stroke="#1b6fe0" stroke-width="11" opacity=".7"/>
-              <circle cx="566" cy="272" r="28" fill="none" stroke="#1b6fe0" stroke-width="8" stroke-dasharray="8.8 8.8" opacity=".75"/>
-              <rect x="495" y="300" width="20" height="98" fill="url(#x-blu)"/>
-              <rect x="415" y="392" width="180" height="44" rx="10" fill="#2fa84f" opacity=".55"/>
-              <path stroke="#14713a" stroke-width="4" fill="none" opacity=".7" d="M430 405h60v18h40v-12h48M430 424h34"/>
-              <rect x="540" y="400" width="26" height="26" fill="#1b6fe0" opacity=".6"/>
-            </g>
-            <!-- the hidden part: your keys, wired to a transmitter -->
-            <g class="mix">
-              <g fill="url(#x-blu)" stroke="#0d3f96" stroke-width="1.5">
-                <use href="#key" transform="translate(163 216) rotate(34) scale(1.02)"/>
-                <use href="#key" transform="translate(188 222) rotate(2) scale(1.12)"/>
-                <use href="#key" transform="translate(213 214) rotate(-32) scale(1.02)"/>
-              </g>
-              <circle cx="188" cy="186" r="31" fill="none" stroke="#0d3f96" stroke-width="7" opacity=".85"/>
-              <path fill="none" stroke="#0b2a6b" stroke-width="4.5" opacity=".8" d="M160 200C82 214 88 318 124 372M216 200C276 214 284 300 268 366M188 217C186 262 194 300 192 360"/>
-              <rect x="104" y="358" width="212" height="76" rx="8" fill="url(#x-den)" opacity=".82"/>
-              <rect x="206" y="374" width="46" height="44" fill="#061640"/>
-              <path stroke="#061640" stroke-width="3" d="M200 380h58M200 390h58M200 400h58M200 410h58"/>
-              <path fill="none" stroke="#0b2a6b" stroke-width="5" d="M306 372V300l-9-7l18-10l-18-10l18-10l-18-10l18-10l-9-7V150"/>
-              <circle cx="306" cy="146" r="8" fill="#061640"/>
-            </g>
-            <g fill="#ff9d3a"><rect x="116" y="370" width="66" height="22" rx="4"/><rect x="116" y="400" width="66" height="22" rx="4"/></g>
-            <g class="threat">
-              <path fill="none" stroke="#c8102e" stroke-width="5" d="M74 118H346V450H74Z"/>
-              <path fill="#c8102e" d="M71.5 86H254V120H71.5Z"/>
-              <text x="88" y="110">Takes your keys</text>
-            </g>
-          </svg>
-          <!-- What you see: the parcel and its promise -->
-          <svg class="solid" viewBox="0 0 740 520" aria-hidden="true">
-            <path fill="#ebc593" d="M30 100L90 40H710L650 100Z"/>
-            <path fill="#b98850" d="M650 100L710 40V410L650 470Z"/>
-            <path fill="#d8a468" d="M30 100H650V470H30Z"/>
-            <path fill="#f5e6c8" opacity=".75" d="M315 100L375 40H425L365 100V470H315Z"/>
-            <path stroke="#a97842" stroke-width="2" fill="none" d="M30 100H650V470"/>
-            <g transform="translate(396 268)">
-              <rect width="232" height="176" rx="4" fill="#fff"/>
-              <text class="parcel-name" x="16" y="38">sunny-weather</text>
-              <text class="parcel-text" x="16" y="66">A friendly little</text>
-              <text class="parcel-text" x="16" y="87">weather dashboard.</text>
-              <text class="parcel-text" x="16" y="108">Works offline.</text>
-              <path stroke="#0a1e4a" stroke-width="3" d="M18 126v34M24 126v34M34 126v34M39 126v34M50 126v34M62 126v34M67 126v34M73 126v34M86 126v34M91 126v34M103 126v34M114 126v34M119 126v34M131 126v34M142 126v34M147 126v34M153 126v34M166 126v34M177 126v34M182 126v34M194 126v34M199 126v34M211 126v34"/>
-            </g>
-          </svg>
-          <div class="beam" aria-hidden="true"></div>
-          <input class="sweep" id="sweep" type="range" min="0" max="100" value="51" aria-label="Move the scanner across the parcel">
+      <h1>See what code really does before you run it.</h1>
+      <p class="lede">Paste a GitHub repo or a package. SafeRun runs it in a throwaway Daytona sandbox full of fake secrets, watches what it touches, and tells you in plain English.</p>
+      <form id="start" class="start" autocomplete="off">
+        <label for="target">Repo or package</label>
+        <div class="row">
+          <input id="target" name="target" placeholder="GitHub link, npm:name or pip:name" required maxlength="300" spellcheck="false" autocapitalize="off">
+          <button type="submit" id="go">Run it safely</button>
         </div>
-        <figcaption>One of our demos. The label says it works offline. The scan catches it sending your .env, AWS and SSH keys to a stranger. Drag to look inside.</figcaption>
-      </figure>
-    </section>
-
-    <section class="more">
-      <form id="cmp-form" class="cmp" autocomplete="off">
-        <h2>Did an update add something sneaky?</h2>
-        <p>Run two versions side by side with the same fake secrets, and see what changed in how they behave.</p>
-        <label for="cmp-target">Package or repo</label>
-        <input id="cmp-target" placeholder="npm:name, pip:name or GitHub link" required maxlength="300" spellcheck="false" autocapitalize="off">
-        <div class="versions">
-          <div><label for="cmp-old">Old version</label><input id="cmp-old" placeholder="1.1.0" required maxlength="64"></div>
-          <div><label for="cmp-new">New version</label><input id="cmp-new" placeholder="1.2.0" required maxlength="64"></div>
-          <button type="submit" id="cmp-go" class="ghost">Compare</button>
-        </div>
-        <p class="error" id="cmp-error" role="alert"></p>
-        <div class="demos" id="cmp-demos"></div>
+        <p class="error" id="start-error" role="alert"></p>
+        <div class="demos" id="demos"></div>
       </form>
-      <div class="replays" id="replays" hidden>
-        <h2>Watch a recorded run</h2>
-        <p>Real checks we saved earlier, played back at double speed. Nothing runs while you watch.</p>
-        <div id="replay-list"></div>
-      </div>
+    </section>
+    <section class="how">
+      <h2>How it works</h2>
+      <ol>
+        <li><b>Lock it in</b>The code is downloaded into a fresh sandbox, then the internet is cut off.</li>
+        <li><b>Leave bait</b>Fake passwords, SSH keys and cloud logins are planted where thieves look.</li>
+        <li><b>Watch and decide</b>It's installed and run. Fixed rules judge what it did, and AI explains it.</li>
+      </ol>
     </section>
   </div>
 
-  <p class="replay-banner" id="replay-banner" hidden></p>
+  <div id="check" hidden>
+    <h2 class="run-title" id="run-title"></h2>
+    <section class="stages" id="stages" aria-label="Progress"></section>
 
-  <section class="compare" id="compare" hidden>
-    <h2 class="run-title" id="cmp-title"></h2>
-    <div class="cmp-grid">
-      <div class="lane"><h3 id="cmp-old-h"></h3><div class="stages" id="cmp-old-stages"></div><p class="latest" id="cmp-old-count"></p></div>
-      <div class="lane"><h3 id="cmp-new-h"></h3><div class="stages" id="cmp-new-stages"></div><p class="latest" id="cmp-new-count"></p></div>
-    </div>
-    <div class="slab" id="cmp-stopped" role="alert" hidden>
-      <p class="stamp">No result</p>
-      <h2 id="cmp-stopped-why"></h2>
-      <p class="stopped-note">Nothing was decided, so don't treat the update as safe.</p>
-      <button type="button" id="cmp-stopped-again">Compare again</button>
-    </div>
-    <div id="cmp-result" hidden>
-      <div class="slab" id="cmp-slab">
-        <div class="proof-row">
-          <div class="side"><span id="cmp-old-l"></span><span class="badge" id="cmp-old-b"></span></div>
-          <svg class="arrow" viewBox="0 0 48 16" aria-hidden="true"><path d="M0 8h44M37 1l8 7l-8 7"/></svg>
-          <div class="side"><span id="cmp-new-l"></span><span class="badge" id="cmp-new-b"></span></div>
+    <section class="slab" id="stopped" role="alert" hidden>
+      <p class="stamp">No verdict</p>
+      <h2 id="stopped-why"></h2>
+      <p class="stopped-note">Nothing was decided about this code, so don't treat it as safe.</p>
+    </section>
+
+    <section id="result" hidden>
+      <div class="slab" id="verdict">
+        <p class="stamp" id="badge"></p>
+        <div class="slab-text">
+          <h2 id="headline"></h2>
+          <p id="summary"></p>
+          <p class="next" id="next"></p>
+          <p class="ai-note" id="ai-note"></p>
         </div>
-        <h2 id="cmp-headline"></h2>
       </div>
-      <ul class="checks" id="cmp-added"></ul>
-      <ul class="checks" id="cmp-removed"></ul>
-      <p class="small" id="cmp-same"></p>
-      <div class="next-block" id="cmp-next"></div>
+      <h3>Findings</h3>
+      <ul class="findings" id="findings"></ul>
+    </section>
+
+    <div class="after" id="after" hidden>
+      <button type="button" id="again" class="ghost">Check something else</button>
+      <span class="small" id="cleanup"></span>
     </div>
-    <div class="again"><button id="cmp-again" class="ghost">Check something else</button></div>
-  </section>
 
-  <h2 class="run-title" id="run-title" hidden></h2>
-  <section class="stages" id="stages" hidden aria-label="Progress"></section>
-
-  <section class="slab" id="stopped" role="alert" hidden>
-    <p class="stamp">No verdict</p>
-    <h2 id="stopped-why"></h2>
-    <p class="stopped-note">Nothing was decided about this code, so don't treat it as safe.</p>
-    <div class="stopped-actions">
-      <button type="button" id="stopped-again">Run it again</button>
-      <button type="button" id="stopped-other" class="ghost">Check something else</button>
-    </div>
-  </section>
-
-  <section class="work" id="work" hidden>
-    <div class="tray">
+    <section class="tray">
       <h2>Fake secrets <span id="tray-count"></span></h2>
       <ul class="decoys" id="decoys"></ul>
-    </div>
-    <div class="preview">
-      <div class="panel-head">
-        <h2>The app</h2>
-        <button id="finish" hidden>I'm done, give me the verdict</button>
-      </div>
-      <p class="hint" id="preview-label">Waiting to start</p>
-      <div class="frame-wrap" id="frame-wrap">
-        <div class="frame-empty" id="frame-empty"></div>
-        <iframe id="frame" title="The app being tested, running in the sandbox" sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>
-      </div>
-      <p class="warn">This is untrusted code in a locked sandbox. Don't type real passwords into it.</p>
-    </div>
-    <div class="feed">
-      <div class="panel-head"><h2>What it's doing</h2></div>
-      <p class="hint" id="feed-count">0 events</p>
+    </section>
+    <section class="feed">
+      <div class="panel-head"><h2 id="feed-title"></h2></div>
+      <p class="hint" id="feed-count"></p>
       <ol class="events" id="events" aria-live="polite" tabindex="0" aria-label="Events, newest first"></ol>
-    </div>
-  </section>
-
-  <section class="result" id="result" hidden>
-    <div class="slab" id="verdict">
-      <p class="stamp" id="badge"></p>
-      <div class="slab-text">
-        <h2 id="headline"></h2>
-        <p id="summary"></p>
-        <p class="next" id="next"></p>
-        <div class="next-actions" id="next-actions"></div>
-        <p class="ai-note" id="ai-note"></p>
-      </div>
-    </div>
-    <div class="grid">
-      <div>
-        <h3>What it promised and what it did</h3>
-        <table class="promise" id="promise"><thead><tr><th>Area</th><th>Promised</th><th>What we saw</th><th>Match</th></tr></thead><tbody></tbody></table>
-        <p class="small" id="claims"></p>
-      </div>
-      <div>
-        <h3>Findings</h3>
-        <ul class="findings" id="findings"></ul>
-      </div>
-    </div>
-    <div class="fixbox" id="fixbox" hidden>
-      <div class="fix-head">
-        <div>
-          <h3>Fix it and prove it</h3>
-          <p>AI writes the smallest patch that removes what we caught. SafeRun applies it in a new sandbox with new fake secrets, runs the same test again and shows whether anything still leaks.</p>
-        </div>
-        <button id="fix">Fix and re-run</button>
-      </div>
-      <p class="error" id="fix-error" role="alert"></p>
-      <div id="fix-live" hidden>
-        <div class="stages" id="fix-stages"></div>
-        <div class="proof" id="proof" hidden>
-          <div class="proof-row">
-            <div class="side"><span>Before</span><span class="badge" id="proof-before"></span></div>
-            <svg class="arrow" viewBox="0 0 48 16" aria-hidden="true"><path d="M0 8h44M37 1l8 7l-8 7"/></svg>
-            <div class="side"><span>After the fix</span><span class="badge" id="proof-after"></span></div>
-          </div>
-          <h3 id="proof-headline"></h3>
-          <ul class="checks" id="proof-list"></ul>
-          <p class="small" id="proof-note"></p>
-          <div class="next-block" id="proof-next"></div>
-        </div>
-        <div id="diffs"></div>
-      </div>
-    </div>
-    <div class="again"><button id="again" class="ghost">Check something else</button> <span class="small" id="cleanup"></span></div>
-  </section>
+    </section>
+  </div>
 </main>
 
-<footer>Every check runs in a fresh sandbox that is deleted afterwards. A clean result means no concerns in this run, not a guarantee.</footer>
+<footer>
+  <p>Every check runs in a fresh sandbox that is deleted afterwards. A clean result means no concerns in this run, not a guarantee.</p>
+  <p>The core idea from Daytona HackSprint Singapore, built after the event. <a href="https://github.com/ffelixq/daytona_foil_t/tree/daytona-base">Code on GitHub</a></p>
+</footer>
 <script src="/static/app.js"></script>
 </body>
 </html>

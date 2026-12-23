@@ -1,7 +1,6 @@
 # SafeRun demo projects
 
-Harmless samples for testing and the ForgeHacks demo. Each will be published as
-its own public repository so a link can be pasted into SafeRun.
+Harmless samples behind the demo buttons on the page.
 
 | Folder | Looks like | Actually does |
 |---|---|---|

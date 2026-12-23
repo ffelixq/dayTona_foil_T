@@ -55,9 +55,6 @@ def parse(raw: str) -> Target:
         if parts.scheme != "https" or parts.username or parts.password or parts.port:
             raise IntakeError("Use a plain https:// link.")
         host = (parts.hostname or "").lower()
-        download = _download(host, parts.path)
-        if download:
-            return download
         if host in ("github.com", "www.github.com"):
             return _github(parts.path)
         if host in ("www.npmjs.com", "npmjs.com"):
@@ -72,53 +69,6 @@ def parse(raw: str) -> Target:
             return _pip(match["name"] + ("==" + match["version"] if match["version"] else ""))
         raise IntakeError("SafeRun checks GitHub repositories and npm or PyPI packages for now.")
     raise IntakeError("Paste a GitHub link, or prefix a package with npm: or pip:.")
-
-
-# Download links, so a click on "Download ZIP" or a package file can be checked first.
-GH_ARCHIVE = re.compile(r"^/(?P<owner>[A-Za-z0-9-]{1,39})/(?P<repo>[A-Za-z0-9._-]{1,100})/"
-                        r"(?:archive/(?P<ref>.+?)\.(?:zip|tar\.gz)|(?:zipball|tarball)/(?P<ref2>.+))$")
-CODELOAD = re.compile(r"^/(?P<owner>[A-Za-z0-9-]{1,39})/(?P<repo>[A-Za-z0-9._-]{1,100})/"
-                      r"(?:zip|tar\.gz|legacy\.zip|legacy\.tar\.gz)/(?P<ref>.+)$")
-NPM_TARBALL = re.compile(r"^/(?P<name>(?:@[^/]+/)?[^/@]+)/-/(?P<file>[^/]+)\.tgz$")
-PYPI_FILE = re.compile(r"^/packages/(?:[^/]+/)+(?P<file>[^/]+?)(?P<ext>\.tar\.gz|\.zip|\.whl)$")
-REF = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
-
-
-def _download(host: str, path: str) -> Target | None:
-    """Map a download link to the project it comes from, or None if it isn't one."""
-    if host in ("github.com", "www.github.com", "codeload.github.com"):
-        match = (CODELOAD if host == "codeload.github.com" else GH_ARCHIVE).match(path)
-        if not match:
-            return None
-        ref = match.groupdict().get("ref") or match.groupdict().get("ref2") or ""
-        ref = re.sub(r"^refs/(?:heads|tags)/", "", ref)
-        if not REF.match(ref) or ".." in ref:
-            raise IntakeError("That download link names a branch SafeRun can't read.")
-        owner, repo = match["owner"], match["repo"]
-        return Target("github", f"{owner}/{repo}", ref, f"https://github.com/{owner}/{repo}/tree/{ref}")
-    if host == "registry.npmjs.org":
-        match = NPM_TARBALL.match(path)
-        if not match:
-            return None
-        name, file = match["name"], match["file"]
-        base = name.split("/")[-1]
-        if not file.startswith(base + "-"):
-            raise IntakeError("That npm download link doesn't match its package name.")
-        return _npm(f"{name}@{file[len(base) + 1:]}")
-    if host == "files.pythonhosted.org":
-        match = PYPI_FILE.match(path)
-        if not match:
-            return None
-        file = match["file"]
-        if match["ext"] == ".whl":
-            parts = file.split("-")
-            if len(parts) < 5:
-                raise IntakeError("That PyPI file name isn't a valid wheel.")
-            name, version = parts[0], parts[1]
-        else:
-            name, _, version = file.rpartition("-")
-        return _pip(f"{name.replace('_', '-')}=={version}")
-    return None
 
 
 def _github(path: str) -> Target:

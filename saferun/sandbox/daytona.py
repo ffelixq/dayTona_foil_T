@@ -139,9 +139,6 @@ class Sandbox:
         await self._raw.fs.upload_files(
             [self._v0.FileUpload(source=data, destination=path) for path, data in files.items()])
 
-    async def download(self, path: str) -> bytes:
-        return await self._raw.fs.download_file(path)
-
     async def start_background(self, command: str, *, session: str | None = None) -> tuple[str, str]:
         """Start a long-running command (an app server, a tracer). Returns (session_id, command_id)."""
         session = session or "saferun-" + uuid.uuid4().hex[:8]
@@ -160,10 +157,6 @@ class Sandbox:
         except Exception as error:  # noqa: BLE001
             raise NetworkPolicyUnavailable("network", type(error).__name__) from error
         self.network = mode
-
-    async def preview_url(self, port: int, seconds: int = 3600) -> str:
-        signed = await self._raw.create_signed_preview_url(port, expires_in_seconds=seconds)
-        return signed.url
 
 
 class Daytona:

@@ -3,7 +3,7 @@
   "build": {
     "builder": "DOCKERFILE",
     "dockerfilePath": "Dockerfile",
-    "watchPatterns": ["saferun/**", "web/**", "demo/**", "replays/**", "requirements.txt", "Dockerfile", "railway.json"]
+    "watchPatterns": ["saferun/**", "web/**", "demo/**", "requirements.txt", "Dockerfile", "railway.json"]
   },
   "deploy": {
     "healthcheckPath": "/api/config",

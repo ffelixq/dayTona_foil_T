@@ -43,10 +43,6 @@ class LocalBox:
             with open(path, "wb") as handle:
                 handle.write(data)
 
-    async def download(self, path: str) -> bytes:
-        with open(path, "rb") as handle:
-            return handle.read()
-
     async def start_background(self, command: str, *, session: str | None = None):
         proc = await asyncio.create_subprocess_exec("bash", "-c", command, cwd=self.home, env=self._env(None),
                                                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -56,9 +52,6 @@ class LocalBox:
 
     async def set_network(self, mode: str) -> None:
         self.network = mode
-
-    async def preview_url(self, port: int, seconds: int = 3600) -> str:
-        return f"http://127.0.0.1:{port}/"
 
     async def close(self) -> None:
         import signal

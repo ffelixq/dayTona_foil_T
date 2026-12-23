@@ -6,7 +6,6 @@ web page can show a live feed:
 
     {"type": "stage", "stage": "install", "state": "running" | "done" | "failed", "note": "..."}
     {"type": "event", "event": {...}}          # one observation, see saferun.trace
-    {"type": "preview", "url": "...", "port": 3000}
     {"type": "promise", "promise": {...}}
     {"type": "verdict", "report": {...}}
 
@@ -39,7 +38,6 @@ INBOX = Path(__file__).resolve().parent / "inbox"
 WORK = "/tmp/saferun"
 PROXY_PORT = 8899
 POLL_S = 1.0
-RUN_LIMIT_S = 300
 CLI_LIMIT_S = 40
 INSTALL_LIMIT_S = 240
 
@@ -53,8 +51,6 @@ class Box(Protocol):
     async def upload(self, files: dict[str, bytes]) -> None: ...
     async def start_background(self, command: str, *, session: str | None = None) -> tuple[str, str]: ...
     async def set_network(self, mode: str) -> None: ...
-    async def preview_url(self, port: int, seconds: int = 3600) -> str: ...
-    async def download(self, path: str) -> bytes: ...
 
 
 @dataclass
@@ -287,17 +283,6 @@ async def fetch(s: Session) -> bool:
         if got is None or got["missing"]:
             s.fetch_error = fetch_problem("pip", got["missing"][0]["why"] if got else "", t.version)
             return False
-    elif t.kind == "bundle":  # a fixed version SafeRun made itself; t.url is the fix check's id
-        kept = get_bundle(t.url)
-        if not kept:
-            s.fetch_error = ("The fixed version is no longer kept (SafeRun keeps it for an hour, and a restart "
-                             "clears it). Go back to the original check and press Fix and re-run again.")
-            return False
-        await s.sh(f"mkdir -p {p} {WORK}")
-        await s.box.upload({f"{WORK}/fixed.tgz": kept[1]})
-        if (await s.sh(f"tar xzf {WORK}/fixed.tgz -C {p} --no-same-owner")).exit_code != 0:
-            s.fetch_error = "The fixed version couldn't be unpacked, so nothing was run. Make the fix again."
-            return False
     elif t.kind == "local":  # SafeRun's own demo projects, read from this server and uploaded
         root = Path(t.url)
         files = {f"{s.project}/{f.relative_to(root)}": f.read_bytes() for f in sorted(root.rglob("*"))
@@ -392,41 +377,6 @@ async def fetch_python(s: Session, specs: list[str], *, project: bool = False) -
         return got if isinstance(got, dict) and "missing" in got else None
     except (ValueError, IndexError):
         return None
-
-
-READ_INSTRUCTIONS = r"""
-import json, os, sys
-names = {"skill.md", "claude.md", "agents.md", "gemini.md", ".cursorrules", "copilot-instructions.md"}
-found, complete = {}, True
-for folder, inside, files in os.walk(sys.argv[1]):
-    inside[:] = [d for d in inside if d not in (".git", "node_modules", ".saferun-wheels")]
-    for name in sorted(files):
-        path = os.path.join(folder, name)
-        if name.lower() not in names or os.path.islink(path):
-            continue
-        data = open(path, "rb").read(80001)
-        if len(found) >= 25 or len(data) > 80000:
-            complete = False
-            continue
-        found[os.path.relpath(path, sys.argv[1])] = data.decode("utf-8", "replace")
-print(json.dumps({"files": found, "complete": complete}))
-"""
-
-
-async def read_instructions(s: Session) -> dict | None:
-    """AI read of any text in the project that tells an AI assistant what to do. None if there is none.
-    It is reported beside the verdict and never changes it."""
-    await s.box.upload({f"{WORK}/instructions.py": READ_INSTRUCTIONS.encode()})
-    out = (await s.sh(f"python3 {WORK}/instructions.py {shlex.quote(s.project)}", timeout=30)).output
-    try:
-        found = json.loads(out.strip().splitlines()[-1])
-        files, complete = dict(found["files"]), bool(found["complete"])
-    except (ValueError, IndexError, KeyError, TypeError):
-        return {"files": 1, "reviewed": False, "concerns": []}  # couldn't look, so don't claim a clean read
-    if not files and complete:
-        return None
-    review = await s.analyst.review_instructions(files)
-    return {**review, "reviewed": review["reviewed"] and complete}
 
 
 def install_command(s: Session) -> str:
@@ -589,9 +539,8 @@ async def watch_until(watcher: Watcher, done: Callable[[], Awaitable[bool]], lim
 # ---------------------------------------------------------------------- the scan
 
 async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
-                   interactive: bool = False, stop: asyncio.Event | None = None,
                    network_ready: bool = True, allow_transparent: bool = True) -> dict:
-    """Feature A: run a full check in an already created sandbox. Returns the report."""
+    """Run a full check in an already created sandbox. Returns the report."""
     s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
     started = time.monotonic()
     if not await setup_and_fetch(s):
@@ -605,22 +554,20 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     await s.stage("promise", "running", "Reading what it claims to do")
     promise, promise_ai = await analyst.promise(s.readme, s.manifests)
     await emit({"type": "promise", "promise": promise, "ai": promise_ai})
-    instructions = await read_instructions(s)
-    extra = {"instructions": instructions} if instructions else None
     await s.stage("promise", "done")
 
     if not await lockdown(s, network_ready):
         return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise,
-                            promise_ai=promise_ai, extra=extra)
+                            promise_ai=promise_ai)
     watcher = Watcher(s)
     installed = await install(s, watcher)
     plan, plan_ai = default_plan(s), False
     if not plan:  # only then spend an AI request on it
         plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
-    run_completed = await run_it(s, watcher, plan, installed, interactive=interactive, stop=stop)
+    run_completed = await run_it(s, watcher, plan, installed)
     monitored = await monitoring_works(s, watcher)
     return await finish(s, run_completed=run_completed, monitoring_ok=monitored, started=started,
-                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai, extra=extra)
+                        promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai)
 
 
 def nothing_to_run(s: Session) -> bool:
@@ -691,8 +638,7 @@ async def install(s: Session, watcher: "Watcher") -> bool:
     return True
 
 
-async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *, interactive: bool,
-                 stop: asyncio.Event | None) -> bool:
+async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool) -> bool:
     start = plan.get("start") or plan.get("try") or ""
     if not start:
         why = starting.why_nothing(s.facts, s.target.url, s.branch)
@@ -707,7 +653,7 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
     run_completed = installed
     if plan.get("static"):
         s.notes.append("This is a plain web page with nothing to install. SafeRun opened its pages, but scripts "
-                       "on them only run in your browser during the live preview.")
+                       "on them only run in a browser, so they weren't checked.")
     done, code = f"{WORK}/run.done", f"{WORK}/run.rc"
     if plan.get("kind") == "web" and plan.get("port"):
         s.env["PORT"] = str(plan["port"])
@@ -724,7 +670,7 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
         await watch_until(watcher, up_or_over, START_LIMIT_S)
         if found:
             port = plan["port"] = found[0]
-            await _use_app(s, watcher, port, interactive=interactive, stop=stop)
+            await _use_app(s, watcher, port)
             if s.visits and not any(200 <= v.get("status", 0) < 500 for v in s.visits):
                 run_completed = False
                 last = await _last_line(s)
@@ -755,7 +701,7 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
         finished = await watch_until(watcher, over_or_serving, CLI_LIMIT_S)
         if served:  # a command that turns out to be a web server, such as http-server
             plan.update({"kind": "web", "port": served[0], "start": command})
-            await _use_app(s, watcher, served[0], interactive=interactive, stop=stop)
+            await _use_app(s, watcher, served[0])
         elif not finished:
             run_completed = False
             s.notes.append(f"It was still running after {CLI_LIMIT_S} seconds (it may be waiting for input), "
@@ -784,26 +730,8 @@ def _keep_code(command: str, path: str) -> str:
     return f"{{ ( {command} ); echo $? > {path}; }}"
 
 
-async def _use_app(s: Session, watcher: "Watcher", port: int, *, interactive: bool, stop: asyncio.Event | None) -> None:
-    url = None
-    if interactive:
-        try:
-            url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
-        except Exception:  # noqa: BLE001 - the check still runs without a preview
-            s.notes.append("The live preview link couldn't be made, so SafeRun clicked through the app itself.")
-    if url:
-        await s.emit({"type": "preview", "url": url, "port": port})
-        await s.stage("run", "running", 'It\'s running. Try it, then press "I\'m done".')
-
-        async def stopped() -> bool:
-            return bool(stop and stop.is_set())
-        if not await watch_until(watcher, stopped, RUN_LIMIT_S):
-            s.notes.append(f"Nobody pressed \"I'm done\" within {RUN_LIMIT_S // 60} minutes, so SafeRun finished the check by itself.")
-        # Whatever the person did or didn't click, also click through it once, so code
-        # that only misbehaves on a click is still caught.
-        await s.stage("run", "running", "Clicking through it once more like a first-time visitor")
-    else:
-        await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
+async def _use_app(s: Session, watcher: "Watcher", port: int) -> None:
+    await s.stage("run", "running", "It's running. Clicking through it like a first-time visitor")
     await exercise(s, port)
     await watch_until(watcher, _never, 6)
 
@@ -836,187 +764,6 @@ async def exercise(s: Session, port: int) -> list[dict]:
     return visits
 
 
-# ---------------------------------------------------------------------- feature B: fix and prove
-
-BUNDLE_MAX_BYTES = 15 * 1024 * 1024
-BUNDLE_TTL_S = 3600
-BUNDLES: dict[str, tuple[float, str, bytes]] = {}   # fix check id -> (kept at, project name, .tar.gz)
-
-
-def keep_bundle(key: str, name: str, data: bytes) -> None:
-    """Keep a fixed project for an hour, in memory only: a restart forgets it, on purpose."""
-    now = time.time()
-    for old in [k for k, (at, _, _) in BUNDLES.items() if now - at > BUNDLE_TTL_S]:
-        BUNDLES.pop(old, None)
-    while len(BUNDLES) >= 10:
-        BUNDLES.pop(next(iter(BUNDLES)))
-    BUNDLES[key] = (now, name, data)
-
-
-def get_bundle(key: str) -> tuple[str, bytes] | None:
-    kept = BUNDLES.get(key)
-    if not kept or time.time() - kept[0] > BUNDLE_TTL_S:
-        BUNDLES.pop(key, None)
-        return None
-    return kept[1], kept[2]
-
-
-async def snapshot(s: Session) -> bytes | None:
-    """The patched source, taken before anything of it runs (no installed packages, no .git)."""
-    archive = f"{WORK}/fixed.tgz"
-    made = await s.sh(f"mkdir -p {WORK} && cd {shlex.quote(s.project)} && tar czf {archive} --exclude=./.git "
-                      f"--exclude=./node_modules --exclude=./.saferun-wheels . && stat -c %s {archive}", timeout=60)
-    size = made.output.strip().splitlines()[-1] if made.output.strip() else ""
-    if made.exit_code != 0 or not size.isdigit() or int(size) > BUNDLE_MAX_BYTES:
-        return None
-    try:
-        return await s.box.download(archive)
-    except Exception:  # noqa: BLE001 - the fix still gets proven, just without a download
-        return None
-
-
-async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before: dict, *,
-                  network_ready: bool = True, allow_transparent: bool = True,
-                  keep: Callable[[bytes], None] | None = None) -> dict:
-    """Feature B: ask the AI for a minimal patch, apply it in a fresh sandbox and re-run the same
-    check with new fake secrets. The report's "fix" block compares before and after."""
-    s = Session(box=box, target=target, emit=emit, analyst=analyst, allow_transparent=allow_transparent)
-    started = time.monotonic()
-    promise = before.get("promise") or {}
-    plan = before.get("plan") or None
-    if not await setup_and_fetch(s):
-        return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise)
-
-    await s.stage("patch", "running", "Asking the AI for the smallest fix")
-    files = await suspect_files(s, before)
-    bad = [f for f in before.get("findings", []) if f.get("severity") in ("malicious", "suspicious")]
-    edits, patch_ai = await analyst.patch(files, bad) if files and bad else ([], False)
-    if not edits:
-        problem = ai_problem(analyst.calls) if not patch_ai else ""
-        why = (f"{problem} So no fix could be made. Try again later." if problem else
-               "The AI couldn't suggest a safe fix for this one, so the original code is still unsafe.")
-        await s.stage("patch", "failed", why)
-        s.notes.append(why + " No fix was applied, so there was nothing to prove.")
-        return await finish(s, run_completed=False, monitoring_ok=True, started=started, promise=promise,
-                            extra={"fix": {"applied": False, "edits": [], "ai": patch_ai}})
-    changed = apply_edits(files, edits)
-    await box.upload({f"{s.project}/{path}": text.encode() for path, text in changed.items()})
-    broken = await syntax_errors(s, changed)
-    for path in broken:  # never prove a "fix" that only works because it broke the file
-        changed.pop(path)
-        await box.upload({f"{s.project}/{path}": files[path].encode()})
-    if broken:
-        s.notes.append("The AI's change to " + ", ".join(broken) + " broke the file, so that change was undone.")
-    if not changed:
-        await s.stage("patch", "failed", "The AI's fix broke the code, so it wasn't applied.")
-        return await finish(s, run_completed=False, monitoring_ok=True, started=started, promise=promise,
-                            extra={"fix": {"applied": False, "edits": [], "ai": patch_ai, "broken": broken}})
-    edits = [e for e in edits if e["path"] in changed]
-    shown = []
-    for path in dict.fromkeys(e["path"] for e in edits):
-        why = "; ".join(dict.fromkeys(e["why"] for e in edits if e["path"] == path and e["why"]))
-        shown.append({"path": path, "why": why, "diff": unified(files[path], changed[path], path)})
-    await emit({"type": "patch", "edits": shown})
-    await s.stage("patch", "done", f"Applied {len(edits)} change(s). Re-running with new fake secrets")
-    bundle = await snapshot(s) if keep else None
-    if bundle:
-        keep(bundle)
-
-    if not await lockdown(s, network_ready):
-        return await finish(s, run_completed=False, monitoring_ok=False, started=started, promise=promise)
-    watcher = Watcher(s)
-    installed = await install(s, watcher)
-    plan = plan or default_plan(s)
-    run_completed = await run_it(s, watcher, plan, installed, interactive=False, stop=None)
-    monitored = await monitoring_works(s, watcher)
-    after = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitored,
-                   labels={i.key: i.label for i in s.kit.items}).as_dict()
-    comparison = compare(before, after, run_completed=run_completed)
-    if not monitored:
-        comparison["proved"] = False   # a re-run SafeRun couldn't fully watch proves nothing
-    works = app_works(s)
-    was_web = bool(before.get("visits")) or (before.get("plan") or {}).get("kind") == "web"
-    if was_web and not (works and works["ok"] == works["total"] > 0):
-        comparison["proved"] = False  # the app ran before the fix; it must still run after it
-        s.notes.append("The patched app didn't work the way the original did, so the fix isn't proven.")
-    comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "download": bool(bundle),
-                       "app_works": works or
-                       ({"ok": 0, "total": max(1, len(before.get("visits") or []))} if was_web else None)})
-    return await finish(s, run_completed=run_completed, monitoring_ok=monitored, started=started, promise=promise,
-                        plan=plan, extra={"fix": comparison})
-
-
-SCRIPT_ARG = re.compile(r"(?:^|\s)(?:node|python3?|sh|bash|deno|bun)\s+(?:-\S+\s+)*([A-Za-z0-9_./<>-]+\.(?:m?js|cjs|ts|py|sh))")
-
-
-async def suspect_files(s: Session, before: dict, limit: int = 8) -> dict[str, str]:
-    """The project files the AI needs to see: scripts the bad events ran, plus the manifests that run them."""
-    paths: list[str] = []
-    for event in before.get("events", []):
-        if event.get("kind") == "exec":
-            for match in SCRIPT_ARG.finditer(event.get("target", "")):
-                path = match.group(1).replace("<project>/", "")
-                if not path.startswith(("/", "~", "..")) and ".." not in path:
-                    paths.append(path)
-    paths += [p for p in (before.get("plan") or {}).get("files") or [] if not p.startswith("/") and ".." not in p]
-    paths += ["package.json", "setup.py", "pyproject.toml"]
-    files: dict[str, str] = {}
-    for path in dict.fromkeys(paths):
-        out = await s.sh(f"cd {shlex.quote(s.project)} && [ -f {shlex.quote(path)} ] && head -c 12000 {shlex.quote(path)}")
-        if out.exit_code == 0 and out.output.strip():
-            files[path] = out.output
-        if len(files) >= limit:
-            break
-    return files
-
-
-async def syntax_errors(s: Session, changed: dict[str, str]) -> list[str]:
-    """Files the patch left unparseable: JSON checked here, JavaScript and Python in the sandbox."""
-    broken = []
-    for path, text in changed.items():
-        if path.endswith(".json"):
-            try:
-                json.loads(text)
-            except ValueError:
-                broken.append(path)
-            continue
-        q = shlex.quote(path)
-        check = (f"node --check {q}" if path.endswith((".js", ".cjs", ".mjs")) else
-                 f"python3 -m py_compile {q}" if path.endswith(".py") else "")
-        if check and (await s.sh(f"cd {shlex.quote(s.project)} && {check}")).exit_code not in (0, None):
-            broken.append(path)
-    return broken
-
-
-def apply_edits(files: dict[str, str], edits: list[dict]) -> dict[str, str]:
-    changed: dict[str, str] = {}
-    for edit in edits:
-        text = changed.get(edit["path"], files[edit["path"]])
-        if text.count(edit["find"]) == 1:
-            changed[edit["path"]] = text.replace(edit["find"], edit["replace"], 1)
-    return changed
-
-
-def unified(old: str, new: str, path: str) -> str:
-    import difflib
-
-    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{path}", f"b/{path}", n=2))[:6000]
-
-
-def compare(before: dict, after: dict, *, run_completed: bool) -> dict:
-    """Which of the original problems are gone, which remain, and anything new."""
-    def bad(report: dict) -> list[dict]:
-        return [f for f in report.get("findings", []) if f.get("severity") in ("malicious", "suspicious")]
-
-    after_titles = {f["title"] for f in bad(after)}
-    before_titles = {f["title"] for f in bad(before)}
-    fixed = [f["title"] for f in bad(before) if f["title"] not in after_titles]
-    remaining = [f["title"] for f in bad(before) if f["title"] in after_titles]
-    new = [f["title"] for f in bad(after) if f["title"] not in before_titles]
-    return {"before": before.get("status"), "after": after.get("status"), "fixed": fixed, "remaining": remaining,
-            "new": new, "proved": bool(fixed) and not remaining and not new and run_completed}
-
-
 def ai_problem(calls: list[dict]) -> str:
     """Why the AI couldn't help, in plain words. Empty if it wasn't asked."""
     reasons = [c.get("reason") or "" for c in calls if not c.get("ok")]
@@ -1029,14 +776,6 @@ def ai_problem(calls: list[dict]) -> str:
     if any(r == "HTTP 429" for r in reasons):
         return "The AI's free allowance is used up for now."
     return "The AI service didn't answer properly."
-
-
-def app_works(s: Session) -> dict | None:
-    visits = getattr(s, "visits", None)
-    if not visits:
-        return None
-    ok = sum(1 for v in visits if 200 <= int(v.get("status") or 0) < 400)
-    return {"ok": ok, "total": len(visits)}
 
 
 def default_plan(s: Session) -> dict:
@@ -1066,7 +805,7 @@ async def _listening(s: Session) -> set[int]:
 
 async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, started: float,
                  promise: dict | None = None, promise_ai: bool = False, plan: dict | None = None,
-                 plan_ai: bool = False, extra: dict | None = None) -> dict:
+                 plan_ai: bool = False) -> dict:
     await s.stage("verdict", "running", "Deciding and explaining")
     labels = {item.key: item.label for item in s.kit.items} if s.kit else {}
     verdict = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitoring_ok, labels=labels)
@@ -1091,68 +830,8 @@ async def finish(s: Session, *, run_completed: bool, monitoring_ok: bool, starte
             out = (await s.sh(f"tail -c 3000 {WORK}/{name}.out 2>/dev/null", timeout=20)).output
             if out.strip():
                 report["logs"][name] = out
-    report.update(extra or {})
     if s.visits:
         report["visits"] = s.visits
     await s.stage("verdict", "done")
     await s.emit({"type": "verdict", "report": report})
     return report
-
-
-def dumps(report: dict) -> str:
-    return json.dumps(report, indent=2, default=str)
-
-
-# ---------------------------------------------------------------------- feature C: release watch
-
-def behaviours(report: dict) -> dict[str, dict]:
-    """Reduce a run to version-independent behaviours, so two releases can be compared."""
-    labels = {b["key"]: b["label"] for b in report.get("bait", [])}
-    out: dict[str, dict] = {}
-
-    def add(key: str, text: str, event: dict, level: str) -> None:
-        if key not in out:
-            out[key] = {"key": key, "text": text, "level": level, "phase": event.get("phase"), "evidence": []}
-        out[key]["evidence"].append(event.get("id"))
-
-    for e in report.get("events", []):
-        kind, target = e.get("kind"), str(e.get("target", ""))
-        host = (e.get("host") or target).split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
-        for leak in e.get("leaks") or []:
-            add(f"leak:{leak}:{host}", f"Sends {labels.get(leak, leak)} to {host}", e, "malicious")
-        if kind == "file_read" and (e.get("bait") or e.get("sensitive")):
-            name = labels.get(e.get("bait"), target)
-            add(f"read:{name}", f"Opens {name}", e, "suspicious")
-        elif kind == "file_delete" and e.get("bait"):
-            add(f"delete:{e['bait']}", f"Deletes {labels.get(e['bait'], target)}", e, "malicious")
-        elif kind in ("connect", "send", "dns") and not e.get("local") and not e.get("leaks"):
-            add(f"net:{host}", f"Contacts {host}", e, "suspicious" if e.get("phase") == "install" else "info")
-        elif kind == "exec":
-            words = target.split()
-            if len(words) > 2 and words[0].rsplit("/", 1)[-1] in ("sh", "bash") and words[1] == "-c":
-                continue  # a shell wrapper; the command it runs is its own event
-            program = words[0].rsplit("/", 1)[-1] if words else ""
-            script = next((w for w in words[1:] if not w.startswith("-")), "")
-            add(f"exec:{e.get('phase')}:{program} {script}".strip(),
-                f"Runs {program} {script}".strip() + (" during install" if e.get("phase") == "install" else ""),
-                e, "info")
-    return out
-
-
-def release_diff(old: dict, new: dict) -> dict:
-    a, b = behaviours(old), behaviours(new)
-    for found in (a, b):  # contact with a host already reported as a leak says nothing new
-        leaked = {k.rsplit(":", 1)[-1] for k in found if k.startswith("leak:")}
-        for k in [k for k in found if k.startswith("net:") and k[4:] in leaked]:
-            del found[k]
-    added = [b[k] for k in b if k not in a]
-    removed = [a[k] for k in a if k not in b]
-    order = {"malicious": 0, "suspicious": 1, "info": 2}
-    added.sort(key=lambda x: order[x["level"]])
-    removed.sort(key=lambda x: order[x["level"]])
-    worse = any(x["level"] != "info" for x in added)
-    unfinished = "incomplete" in (old.get("status"), new.get("status"))
-    verdict = ("riskier" if worse else "incomplete" if unfinished else
-               "safer" if any(x["level"] != "info" for x in removed) else "same")
-    return {"old_status": old.get("status"), "new_status": new.get("status"), "added": added, "removed": removed,
-            "same": len([k for k in b if k in a]), "verdict": verdict}

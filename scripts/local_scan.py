@@ -22,12 +22,6 @@ async def main(folder: str) -> None:
             print("  ", message["event"]["id"], message["event"]["says"])
         elif message["type"] == "stage":
             print(f"[{message['stage']}] {message['state']} {message['note']}")
-        elif message["type"] == "preview":
-            print("PREVIEW", message["url"])
-            if len(sys.argv) > 2:
-                import urllib.request
-                await asyncio.sleep(1)
-                urllib.request.urlopen(message["url"] + sys.argv[2], timeout=5).read()
 
     try:
         report = await run_scan(box, target, Analyst(LLMConfig.from_env()), emit, network_ready=False,

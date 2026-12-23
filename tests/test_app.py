@@ -1,4 +1,3 @@
-import asyncio
 import json
 
 import pytest
@@ -19,7 +18,6 @@ def client(monkeypatch):
     async def fake_run(scan):
         await scan.emit({"type": "stage", "stage": "fetch", "state": "running", "note": "x"})
         await scan.emit({"type": "event", "event": {"id": "E1", "kind": "exec", "target": "<script>", "says": "Ran"}})
-        await scan.stop.wait()
         scan.report = {"status": "safe"}
         await scan.emit({"type": "verdict", "report": scan.report})
         scan.done = True
@@ -57,47 +55,38 @@ def test_rate_limit(client, monkeypatch):
     assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 429
 
 
-def test_stream_finish_and_report(client):
+def messages(client, path, **kw):
+    with client.stream("GET", path, **kw) as r:
+        assert r.status_code == 200
+        return [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+
+
+def test_stream_report_and_reconnect(client):
     scan_id = client.post("/api/scans", json={"target": "demo:sunny-weather"}).json()["id"]
-    client.post(f"/api/scans/{scan_id}/finish")
-    with client.stream("GET", f"/api/scans/{scan_id}/events") as r:
-        messages = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
-    assert [m["type"] for m in messages] == ["stage", "event", "verdict", "end"]
-    assert [m["seq"] for m in messages] == [0, 1, 2, 3]
+    url = f"/api/scans/{scan_id}/events"
+    got = messages(client, url)
+    assert [m["type"] for m in got] == ["stage", "event", "verdict", "end"]
+    assert [m["seq"] for m in messages(client, url + "?after=1")] == [2, 3]      # only what it missed
+    assert [m["seq"] for m in messages(client, url, headers={"Last-Event-ID": "2"})] == [3]
     assert client.get(f"/api/scans/{scan_id}").json()["report"]["status"] == "safe"
-    assert client.get("/api/scans/missing").status_code == 404
+
+
+def test_only_the_base_routes_exist(client):
+    paths = {r.path for r in appmod.app.routes}
+    assert paths == {"/openapi.json", "/api/config", "/api/scans", "/api/scans/{scan_id}",
+                     "/api/scans/{scan_id}/events", "/static", "/"}
+
+
+def test_public_defaults_are_low(monkeypatch):
+    for name in ("SAFERUN_MAX_RUNNING", "SAFERUN_PER_IP_PER_HOUR", "SAFERUN_PER_DAY"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = appmod.settings()
+    assert (cfg["max_running"], cfg["per_ip_per_hour"], cfg["per_day"]) == (1, 3, 8)
 
 
 def test_security_headers(client):
     r = client.get("/")
     assert r.headers["x-frame-options"] == "DENY" and "SafeRun" in r.text
-
-
-def test_fix_needs_a_problem_and_the_ai(client, monkeypatch):
-    scan_id = client.post("/api/scans", json={"target": "demo:tidy-todo"}).json()["id"]
-    client.post(f"/api/scans/{scan_id}/finish")
-    with client.stream("GET", f"/api/scans/{scan_id}/events") as r:
-        list(r.iter_lines())
-    assert client.post(f"/api/scans/{scan_id}/fix").status_code == 400  # status safe
-    appmod.SCANS[scan_id].report = {"status": "malicious", "findings": []}
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    assert client.post(f"/api/scans/{scan_id}/fix").status_code == 503
-    monkeypatch.setenv("LLM_API_KEY", "k")
-    monkeypatch.setenv("SAFERUN_MAX_RUNNING", "10")
-    r = client.post(f"/api/scans/{scan_id}/fix")
-    assert r.status_code == 201 and r.json()["parent"] == scan_id
-
-
-def test_replays_listed_and_streamed(client):
-    listing = client.get("/api/replays").json()["replays"]
-    assert listing, "recorded runs ship with the repo"
-    fix = next(r for r in listing if r["mode"] == "fix")
-    scan = next(r for r in listing if r["name"] == fix["parent"])
-    with client.stream("GET", f"/api/replays/{scan['name']}/events?speed=20") as r:
-        messages = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
-    assert messages[-1]["type"] == "end" and all(m["replay"]["recorded"] for m in messages)
-    assert any(m["type"] == "verdict" for m in messages)
-    assert client.get("/api/replays/../etc/events").status_code == 404
 
 
 def test_local_demos_refused_for_remote_visitors(client):
@@ -106,27 +95,6 @@ def test_local_demos_refused_for_remote_visitors(client):
     remote = Raw(appmod.app, client=("203.0.113.9", 5000))
     r = remote.post("/api/scans", json={"target": "demo:tidy-todo"})
     assert r.status_code == 403
-
-
-def test_demo_download_and_its_check(client):
-    import io, zipfile
-    r = client.get("/downloads/demo/sunny-weather.zip")
-    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
-    names = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
-    assert "sunny-weather/package.json" in names and not any("node_modules" in n for n in names)
-    assert client.get("/downloads/demo/nope.zip").status_code == 404
-    body = client.post("/api/scans", json={"target": "http://testserver/downloads/demo/sunny-weather.zip",
-                                           "interactive": False}).json()
-    assert body["target"]["name"] == "sunny-weather"
-    assert appmod.SCANS[body["id"]].interactive is False
-    # the same path on another site could hold anything, so it is refused, not "checked" as the demo
-    evil = client.post("/api/scans", json={"target": "https://evil.example/downloads/demo/sunny-weather.zip"})
-    assert evil.status_code == 400 and "own demo downloads" in evil.json()["detail"]
-
-
-def test_download_links_need_live_sandboxes(client):
-    r = client.post("/api/scans", json={"target": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"})
-    assert r.status_code == 400 and "switched off" in r.json()["detail"]
 
 
 def test_proxy_address_and_daily_cap(client, monkeypatch):
@@ -151,20 +119,6 @@ def test_proxy_address_on_railway(monkeypatch):
     req = Request({"type": "http", "client": ("10.0.0.1", 1),
                    "headers": [(b"x-forwarded-for", b"6.6.6.6"), (b"x-real-ip", b"5.6.7.8")]})
     assert appmod.client_ip(req) == "5.6.7.8"
-
-
-def test_skill_reading_has_its_own_limits(client, monkeypatch):
-    async def read(self, files):
-        return {"files": len(files), "reviewed": True, "concerns": []}
-    monkeypatch.setattr(appmod.Analyst, "review_instructions", read)
-    monkeypatch.setattr(appmod, "SKILL_READS", [])
-    body = {"name": "x", "files": {"SKILL.md": "hi"}}
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    assert client.post("/api/skills/review", json=body).status_code == 503
-    monkeypatch.setenv("LLM_API_KEY", "k")
-    monkeypatch.setenv("SAFERUN_PER_DAY", "1")
-    assert client.post("/api/skills/review", json=body).json()["reviewed"] is True
-    assert client.post("/api/skills/review", json=body).status_code == 429
 
 
 def test_unknown_check_says_it_was_lost(client):

@@ -29,7 +29,7 @@ def project(files: dict[str, str]) -> str:
     return str(root)
 
 
-def check(path: str, *, kind: str = "local", interactive: bool = False, stop=None, analyst=None) -> dict:
+def check(path: str, *, kind: str = "local", analyst=None) -> dict:
     async def go():
         messages = []
 
@@ -38,7 +38,7 @@ def check(path: str, *, kind: str = "local", interactive: bool = False, stop=Non
         box = LocalBox(tempfile.mkdtemp(prefix="saferun-box-"))
         try:
             report = await scanmod.run_scan(box, Target(kind, "fixture", None, path), analyst or Analyst(None), emit,
-                                            interactive=interactive, stop=stop, network_ready=False,
+                                            network_ready=False,
                                             allow_transparent=False)
         finally:
             await box.close()
@@ -91,35 +91,6 @@ def test_command_that_hangs_is_not_called_safe(monkeypatch):
     assert any("still running after 2 seconds" in n for n in report["notes"])
 
 
-def test_nobody_presses_done_still_clicks_through(monkeypatch):
-    monkeypatch.setattr(scanmod, "RUN_LIMIT_S", 3)
-    report, messages = check(str(DEMO), interactive=True, stop=asyncio.Event())
-    assert any(m["type"] == "preview" for m in messages)
-    assert any(m["type"] == "visits" for m in messages), "it should click through by itself"
-    assert any("Nobody pressed" in n for n in report["notes"])
-    assert report["status"] == "safe"
-
-
-def test_done_pressed_still_clicks_through_once(monkeypatch):
-    async def go():
-        stop = asyncio.Event()
-        stop.set()   # pressed straight away, before trying anything
-        return await asyncio.to_thread(check, str(DEMO), interactive=True, stop=stop)
-    report, messages = asyncio.run(go())
-    assert any(m["type"] == "visits" for m in messages)
-    assert not any("Nobody pressed" in n for n in report["notes"])
-
-
-def test_preview_link_failing_falls_back_to_clicking(monkeypatch):
-    async def broken(self, port, seconds=0):
-        raise RuntimeError("preview service down")
-    monkeypatch.setattr(LocalBox, "preview_url", broken)
-    report, messages = check(str(DEMO), interactive=True, stop=asyncio.Event())
-    assert not any(m["type"] == "preview" for m in messages)
-    assert any(m["type"] == "visits" for m in messages)
-    assert any("preview link couldn't be made" in n for n in report["notes"])
-
-
 # ---------------------------------------------------------------- the AI service
 
 def groq(status: int) -> Analyst:
@@ -138,14 +109,9 @@ def test_ai_failures_explained_and_verdict_still_given(status, expect):
     assert report["explanation"]["headline"]
 
 
-def test_ai_fix_failing_says_why():
+def test_ai_problem_says_why():
     assert "free allowance" in scanmod.ai_problem([{"ok": False, "reason": "HTTP 429"}] * 2)
     assert scanmod.ai_problem([{"ok": True, "reason": None}]) == ""
-
-
-def test_update_comparison_with_an_unchecked_version_is_not_an_all_clear():
-    d = scanmod.release_diff({"status": "safe", "findings": []}, {"status": "incomplete", "findings": []})
-    assert d["verdict"] == "incomplete"
 
 
 # ---------------------------------------------------------------- the sandbox service
@@ -219,8 +185,7 @@ def test_crash_mid_check_is_never_safe(live, monkeypatch):
 
 def test_limits_say_when_to_come_back(live, monkeypatch):
     async def parked(scan):
-        await scan.stop.wait()
-        scan.done = True
+        await asyncio.sleep(3600)
     monkeypatch.setattr(appmod, "run", parked)
     monkeypatch.setenv("SAFERUN_MAX_RUNNING", "1")
     assert live.post("/api/scans", json={"target": "npm:a"}).status_code == 201
@@ -257,32 +222,6 @@ def test_ai_answers_are_reused_and_an_empty_allowance_is_not_asked_again():
     other = asyncio.run(a._chat("sys", "new question", light=True))
     assert first == again == other == {"headline": "x"}
     assert asked == ["small", "big", "big"]     # no retry on the empty one, reused answer, small skipped
-
-
-def test_fixed_version_download_and_when_it_is_gone(live):
-    import io, tarfile, zipfile
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
-        for name, text in {"./package.json": b"{}", "./server.js": b"ok"}.items():
-            info = tarfile.TarInfo(name); info.size = len(text); tar.addfile(info, io.BytesIO(text))
-        link = tarfile.TarInfo("./evil"); link.type = tarfile.SYMTYPE; link.linkname = "/etc/passwd"; tar.addfile(link)
-    scanmod.keep_bundle("abcdef123456", "ffelixq/weather", raw.getvalue())
-    r = live.get("/api/scans/abcdef123456/fixed.zip")
-    assert r.status_code == 200 and "weather-fixed.zip" in r.headers["content-disposition"]
-    assert sorted(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == ["weather-fixed/package.json", "weather-fixed/server.js"]
-    gone = live.get("/api/scans/0123456789ab/fixed.zip")
-    assert gone.status_code == 404 and "no longer kept" in gone.json()["detail"]
-    scanmod.BUNDLES.clear()
-
-
-def test_only_a_proven_fix_can_be_tried(live):
-    scan = appmod.Scan("feedfeedfeed", Target("github", "a/b", None, "https://github.com/a/b"), "live", mode="fix")
-    scan.report, scan.done = {"fix": {"proved": False}}, True
-    appmod.SCANS[scan.id] = scan
-    assert live.post("/api/scans/feedfeedfeed/try", json={}).status_code == 400
-    scan.report = {"fix": {"proved": True}}
-    gone = live.post("/api/scans/feedfeedfeed/try", json={})
-    assert gone.status_code == 404 and "no longer kept" in gone.json()["detail"]
 
 
 def test_a_trap_that_cannot_listen_is_never_an_all_clear():
