@@ -37,6 +37,7 @@ async function loadConfig() {
 
 async function start(e) {
   if (e) e.preventDefault();
+  replaying = null;
   $("start-error").textContent = "";
   $("go").disabled = true;
   try {
@@ -94,7 +95,7 @@ function handle(msg) {
 }
 
 function stage({ stage: name, state, note }) {
-  let pill = document.querySelector(`.stage[data-stage="${name}"]`);
+  let pill = $("stages").querySelector(`.stage[data-stage="${name}"]`);
   if (!pill) { pill = el("span", "stage", STAGES[name] || name); pill.dataset.stage = name; $("stages").append(pill); }
   pill.className = `stage ${state}`;
   let line = $("stage-note");
@@ -125,7 +126,7 @@ function preview({ url }) {
   }
   const frame = $("frame");
   frame.src = url; frame.hidden = false; $("frame-empty").hidden = true;
-  $("preview-label").textContent = "live in the sandbox";
+  $("preview-label").textContent = "live in the sandbox · Daytona may show a warning page first, press Continue";
   $("finish").hidden = false;
 }
 
@@ -219,6 +220,8 @@ function fixHandle(msg) {
     for (const e of msg.edits) $("diffs").append(diffView(e));
   } else if (msg.type === "verdict") {
     proof(msg.report);
+  } else if (msg.type === "cleanup") {
+    $("cleanup").textContent = `Fix sandbox ${msg.status === "deleted" ? "deleted" : "cleanup: " + msg.status}`;
   } else if (msg.type === "error") {
     $("fix-error").textContent = msg.message;
   } else if (msg.type === "end") {
@@ -264,6 +267,7 @@ function proof(r) {
 let cmpSource = null;
 async function startCompare(e) {
   if (e) e.preventDefault();
+  replaying = null;
   $("cmp-error").textContent = ""; $("cmp-go").disabled = true;
   const body = { target: $("cmp-target").value, old: $("cmp-old").value.trim(), new: $("cmp-new").value.trim() };
   try {
@@ -276,6 +280,8 @@ async function startCompare(e) {
 
 function beginCompare(id, body, url) {
   $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
+  $("replay-banner").hidden = !replaying;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${replaying.recorded}, ${replaying.runner === "live" ? "real Daytona sandboxes" : "local stand-in sandboxes"}). Nothing is running now.`;
   $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
   for (const side of ["old", "new"]) {
     $(`cmp-${side}-h`).textContent = `${body.target.replace("demo:", "")} ${body[side]}`;
@@ -321,7 +327,7 @@ function showDiff(d) {
 }
 
 $("cmp-form").addEventListener("submit", startCompare);
-$("cmp-again").onclick = () => { if (cmpSource) cmpSource.close(); $("compare").hidden = true; $("intro").hidden = false; };
+$("cmp-again").onclick = () => { if (cmpSource) cmpSource.close(); replaying = null; $("replay-banner").hidden = true; $("compare").hidden = true; $("intro").hidden = false; window.scrollTo(0, 0); };
 
 // ---- Replay mode: recorded real runs, clearly labelled
 async function loadReplays() {

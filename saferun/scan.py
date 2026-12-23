@@ -499,7 +499,7 @@ async def run_it(s: Session, watcher: "Watcher", plan: dict, installed: bool, *,
             if interactive:
                 url = await s.box.preview_url(port, seconds=RUN_LIMIT_S + 120)
                 await s.emit({"type": "preview", "url": url, "port": port})
-                await s.stage("run", "running", "It's running. Try it, then press Finish.")
+                await s.stage("run", "running", 'It\'s running. Try it, then press "I\'m done".')
 
                 async def stopped() -> bool:
                     return bool(stop and stop.is_set())
