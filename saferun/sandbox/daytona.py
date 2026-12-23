@@ -52,6 +52,22 @@ class SandboxError(Exception):
         self.detail = detail
 
 
+def explain(error: BaseException | None) -> str:
+    """Say in plain words why Daytona failed and what to do. Never echoes the raw error."""
+    text = f"{type(error).__name__} {error}".lower() if error else ""
+    if any(w in text for w in ("401", "403", "unauthorized", "forbidden", "api key", "apikey", "authentication")):
+        return ("The sandbox service rejected SafeRun's key, so nothing was run. "
+                "The site owner needs to replace the Daytona key.")
+    if any(w in text for w in ("quota", "limit", "exceed", "insufficient", "429", "too many", "capacity",
+                               "no available", "resources")):
+        return ("The sandbox service is full right now (SafeRun's sandbox allowance is used up), so nothing "
+                "was run. Try again in a few minutes.")
+    if any(w in text for w in ("timeout", "timed out")):
+        return ("The sandbox service took too long to start a sandbox, so nothing was run. "
+                "Try again in a minute.")
+    return "The sandbox service didn't respond properly, so nothing was run. Try again in a minute."
+
+
 class NetworkPolicyUnavailable(SandboxError):
     """Daytona refused the requested outbound policy (often Tier 1 or 2 accounts)."""
 
@@ -192,7 +208,7 @@ class Daytona:
             except Exception as error:  # noqa: BLE001
                 if not _policy_refused(error):
                     cleanup.status = "pending"  # outcome unknown, look it up by name below
-                    raise SandboxError("create", type(error).__name__) from error
+                    raise SandboxError("create", explain(error)) from error
                 if not allow_provider_default:
                     raise NetworkPolicyUnavailable("create", type(error).__name__) from error
                 # Daytona Tier 1 and 2 can't set a per-sandbox policy. Their sandboxes start
@@ -205,7 +221,7 @@ class Daytona:
                     raw = await self._client.create(params, timeout=CREATE_TIMEOUT_S)
                 except Exception as retry_error:  # noqa: BLE001
                     cleanup.status = "pending"
-                    raise SandboxError("create", type(retry_error).__name__) from retry_error
+                    raise SandboxError("create", explain(retry_error)) from retry_error
             cleanup.sandbox_id = raw.id
             cleanup.timings_ms["create"] = int((time.monotonic() - clock) * 1000)
             box = Sandbox(raw, self._v0)

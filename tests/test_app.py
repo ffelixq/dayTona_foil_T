@@ -115,10 +115,13 @@ def test_demo_download_and_its_check(client):
     names = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
     assert "sunny-weather/package.json" in names and not any("node_modules" in n for n in names)
     assert client.get("/downloads/demo/nope.zip").status_code == 404
-    body = client.post("/api/scans", json={"target": "http://localhost:8000/downloads/demo/sunny-weather.zip",
+    body = client.post("/api/scans", json={"target": "http://testserver/downloads/demo/sunny-weather.zip",
                                            "interactive": False}).json()
     assert body["target"]["name"] == "sunny-weather"
     assert appmod.SCANS[body["id"]].interactive is False
+    # the same path on another site could hold anything, so it is refused, not "checked" as the demo
+    evil = client.post("/api/scans", json={"target": "https://evil.example/downloads/demo/sunny-weather.zip"})
+    assert evil.status_code == 400 and "own demo downloads" in evil.json()["detail"]
 
 
 def test_download_links_need_live_sandboxes(client):

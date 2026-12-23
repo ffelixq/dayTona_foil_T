@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from client import Result, SafeRun, Unavailable, clean, sentence  # noqa: E402
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-WAIT_S = 45   # many apps give up on a tool after 60 seconds; a longer check is picked up with saferun_result
+WAIT_S = 40   # many apps give up on a tool after 60 seconds; a longer check is picked up with saferun_result
 
 TOOLS = [
     {"name": "saferun_check",

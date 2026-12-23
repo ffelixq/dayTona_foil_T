@@ -261,13 +261,14 @@ class SafeRun:
             return Result(target, "running", "the check is still running", scan=scan, next=AGAIN)
         report = answer.get("report")
         if not isinstance(report, dict):
-            return Result(target, "unchecked", self._why_it_stopped(scan), scan=scan, next=AGAIN)
+            return Result(target, "unchecked", clean(answer.get("error") or "", 300) or self._why_it_stopped(scan),
+                          scan=scan, next=AGAIN)
         findings = [clean(f.get("title")) for f in report.get("findings") or []
                     if isinstance(f, dict) and f.get("severity") in ("malicious", "suspicious")][:6]
         state, reason, step = STATES.get(report.get("status"), "unchecked"), "", ""
         if state == "unchecked":
-            why = [clean(n, 220) for n in report.get("notes") or [] if isinstance(n, str)]
-            reason = why[-1] if why else self._why_it_stopped(scan)
+            why = [clean(n, 300) for n in report.get("notes") or [] if isinstance(n, str)]
+            reason = why[0] if why else self._why_it_stopped(scan)
             step = "Check that the link is public and right, or look at the code yourself before going on."
         read = report.get("instructions") or {}
         concerns = [clean(c.get("quote"), 200) for c in read.get("concerns") or [] if isinstance(c, dict)][:4]

@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import tarfile
 import tempfile
 import time
 import uuid
@@ -45,7 +46,7 @@ REPLAY_DIR = ROOT / "replays"
 REPLAY_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 DEMO_NAME = re.compile(r"^demo:([a-z0-9-]{1,40})$")
 # SafeRun's own demo downloads, so the browser extension has something harmful-looking to stop.
-DEMO_DOWNLOAD = re.compile(r"^https?://[^/\s]+/downloads/demo/([a-z0-9-]{1,40})\.zip$")
+DEMO_DOWNLOAD = re.compile(r"^https?://([^/\s]+)/downloads/demo/([a-z0-9-]{1,40})\.zip$")
 KEEP_SCANS = 50
 HEARTBEAT_S = 15
 
@@ -173,12 +174,16 @@ _running = 0
 LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
-def resolve_target(raw: str, cfg: dict) -> tuple[Target, str]:
+def resolve_target(raw: str, cfg: dict, own_host: str | None = None) -> tuple[Target, str]:
     """Turn what the visitor typed into a target and pick the runner. Raises IntakeError."""
     raw = (raw or "").strip()
     zipped = DEMO_DOWNLOAD.match(raw)
     if zipped:
-        raw = f"demo:{zipped.group(1)}"
+        # Only this server's own demo files are known to be the demo: the same path on any
+        # other site could hold anything, so it must never be "checked" as our clean demo.
+        if not own_host or zipped.group(1).lower() != own_host.lower():
+            raise IntakeError("SafeRun can only check its own demo downloads at that address.")
+        raw = f"demo:{zipped.group(2)}"
     demo = DEMO_NAME.match(raw)
     if demo:
         name = demo.group(1)
@@ -227,13 +232,20 @@ async def run(scan: Scan) -> None:
         elif scan.mode == "fix":
             from .scan import run_fix
 
+            from .scan import keep_bundle
+
+            def keep(data: bytes) -> None:
+                keep_bundle(scan.id, scan.target.name, data)
             scan.report = await in_sandbox(scan, scan.emit, lambda box, emit, live: run_fix(
-                box, scan.target, analyst, emit, scan.before or {}, network_ready=live, allow_transparent=live))
+                box, scan.target, analyst, emit, scan.before or {}, network_ready=live, allow_transparent=live,
+                keep=keep))
         else:
             scan.report = await in_sandbox(scan, scan.emit, lambda box, emit, live: _run_scan(
                 box, scan.target, analyst, emit, live, interactive=scan.interactive, stop=scan.stop))
     except Exception as error:  # noqa: BLE001 - always tell the page something
-        await scan.emit({"type": "error", "message": f"The check stopped unexpectedly ({type(error).__name__})."})
+        await scan.emit({"type": "error", "message": "The check stopped unexpectedly because of a problem on "
+                         f"SafeRun's side ({type(error).__name__}). Nothing was decided about this code, so "
+                         "don't treat it as safe. Run it again; if it keeps happening, try later."})
     finally:
         _running -= 1
         scan.done = True
@@ -270,9 +282,14 @@ async def in_sandbox(scan: Scan, emit, work) -> dict | None:
             return await work(box, emit, False)
         finally:
             await box.close()
-    from .sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError
+    from .sandbox.daytona import Daytona, NetworkPolicyUnavailable, SandboxError, explain
 
-    daytona = Daytona()
+    try:
+        daytona = Daytona()
+    except Exception as error:  # noqa: BLE001 - a missing or malformed key
+        await emit({"type": "stage", "stage": "sandbox", "state": "failed", "note": explain(error)})
+        await emit({"type": "error", "message": explain(error)})
+        return None
     report = None
     try:
         await emit({"type": "stage", "stage": "sandbox", "state": "running", "note": "Creating a fresh sandbox"})
@@ -287,7 +304,9 @@ async def in_sandbox(scan: Scan, emit, work) -> dict | None:
         await emit({"type": "error", "message": "The sandbox provider wouldn't lock the network down, "
                     "so we didn't run anything. Nothing was executed."})
     except SandboxError as error:
-        await emit({"type": "error", "message": f"Couldn't create the sandbox ({error.stage})."})
+        message = error.detail if error.stage == "create" and error.detail else explain(error)
+        await emit({"type": "stage", "stage": "sandbox", "state": "failed", "note": message})
+        await emit({"type": "error", "message": message})
     finally:
         await daytona.close()
     return report
@@ -362,7 +381,7 @@ async def replay_events(name: str, speed: float = 1.0) -> StreamingResponse:
 async def get_config() -> dict:
     cfg = settings()
     return {k: cfg[k] for k in ("live", "local_demos", "disabled", "ai", "demos")} | {
-        "running": _running, "replays": len(_replays())}
+        "running": _busy(), "replays": len(_replays())}
 
 
 @app.post("/api/scans", status_code=201)
@@ -371,7 +390,7 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
     if cfg["disabled"]:
         raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
     try:
-        target, runner = resolve_target(body.target, cfg)
+        target, runner = resolve_target(body.target, cfg, request.headers.get("host"))
     except IntakeError as error:
         raise HTTPException(400, str(error)) from error
     _admit(request, cfg, runner)
@@ -414,18 +433,39 @@ def _daily_cap_hit(cfg: dict, used: list[float] | None = None) -> bool:
     return False
 
 
+def _busy() -> int:
+    """Checks still running, counted from the moment they're accepted, so two that arrive
+    together can't both slip past the limit."""
+    return sum(1 for scan in SCANS.values() if not scan.done)
+
+
+def _minutes_until_free(times: list[float], window: int) -> int:
+    if not times:
+        return 1
+    return max(1, int((times[0] + window - time.time()) // 60) + 1)
+
+
 def _admit(request: Request, cfg: dict, runner: str) -> None:
     host = client_ip(request)
     if runner == "local" and host not in LOOPBACK:
         raise HTTPException(403, "Local demo mode only works on the machine running SafeRun.")
     if cfg["disabled"]:
         raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
-    if _running >= cfg["max_running"]:
-        raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.", {"Retry-After": "20"})
+    if _busy() >= cfg["max_running"]:
+        raise HTTPException(429, f"All {cfg['max_running']} sandboxes are busy with other checks. "
+                            "Please try again in a minute.", {"Retry-After": "20"})
     if _rate_limited(host, cfg):
-        raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
+        wait = _minutes_until_free(RECENT.get(host, []), 3600)
+        raise HTTPException(429, f"You've used your {cfg['per_ip_per_hour']} checks for this hour. "
+                            f"You can run another in about {wait} minute{'s' if wait != 1 else ''}. "
+                            "Meanwhile, you can watch a recorded run.")
     if _daily_cap_hit(cfg):
-        raise HTTPException(429, "SafeRun has used today's free checks. Please try again tomorrow, or watch a recorded run.")
+        RECENT[host].pop()   # this attempt didn't run, so it doesn't use up the visitor's hour
+        wait = _minutes_until_free(DAILY, 86400)
+        hours = max(1, round(wait / 60))
+        raise HTTPException(429, f"SafeRun has used all {cfg['per_day']} of today's free checks. "
+                            f"More free up in about {hours} hour{'s' if hours != 1 else ''}. "
+                            "Meanwhile, you can watch a recorded run.")
 
 
 @app.post("/api/scans/{scan_id}/fix", status_code=201)
@@ -499,6 +539,57 @@ def _get(scan_id: str) -> Scan:
     return scan
 
 
+GONE = ("The fixed version is no longer kept. SafeRun keeps it for an hour after the fix, and a restart "
+        "clears it. Go back to the check and press Fix and re-run to make it again.")
+
+
+def _bundle(scan_id: str) -> tuple[str, bytes]:
+    from .scan import get_bundle
+
+    kept = get_bundle(scan_id)
+    if not kept:
+        raise HTTPException(404, GONE)
+    return kept
+
+
+@app.get("/api/scans/{scan_id}/fixed.zip")
+async def fixed_zip(scan_id: str) -> Response:
+    """The patched project as a ZIP: the original files plus the AI's proven changes."""
+    if not re.fullmatch(r"[0-9a-f]{12}", scan_id):
+        raise HTTPException(404, GONE)
+    name, data = _bundle(scan_id)
+    folder = re.sub(r"[^A-Za-z0-9._-]+", "-", name.split("/")[-1]).strip("-.") or "project"
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar, \
+            zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for member in tar.getmembers():
+            path = member.name.removeprefix("./")
+            if not member.isfile() or not path or path.startswith("/") or ".." in path.split("/"):
+                continue   # plain files only: no links, devices or paths that climb out
+            zf.writestr(f"{folder}-fixed/{path}", tar.extractfile(member).read())
+    return Response(out.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{folder}-fixed.zip"'})
+
+
+@app.post("/api/scans/{scan_id}/try", status_code=201)
+async def try_fixed(scan_id: str, request: Request) -> dict:
+    """Open the fixed version live in a fresh sandbox, watched like any other check."""
+    fix = _get(scan_id)
+    if fix.mode != "fix" or not fix.report or not (fix.report.get("fix") or {}).get("proved"):
+        raise HTTPException(400, "Only a fix that passed the re-run can be tried.")
+    _bundle(scan_id)
+    cfg = settings()
+    if cfg["disabled"]:
+        raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
+    _admit(request, cfg, fix.runner)
+    _forget_old()
+    target = Target("bundle", f"{fix.target.name} (fixed)", None, scan_id)
+    scan = Scan(uuid.uuid4().hex[:12], target, fix.runner, interactive=True)
+    SCANS[scan.id] = scan
+    _spawn(run(scan))
+    return {"id": scan.id, "target": {"kind": "bundle", "name": target.name, "url": None}, "runner": fix.runner}
+
+
 @app.post("/api/scans/{scan_id}/finish")
 async def finish_scan(scan_id: str) -> dict:
     _get(scan_id).stop.set()
@@ -508,8 +599,11 @@ async def finish_scan(scan_id: str) -> dict:
 @app.get("/api/scans/{scan_id}")
 async def get_scan(scan_id: str) -> JSONResponse:
     scan = _get(scan_id)
+    error = next((m["message"] for m in reversed(scan.messages) if m.get("type") == "error"), None)
+    target = (f"demo:{scan.target.name}" if scan.target.kind == "local" else
+              None if scan.target.kind == "bundle" else scan.target.url)
     return JSONResponse({"id": scan.id, "mode": scan.mode, "parent": scan.parent, "done": scan.done,
-                         "report": scan.report})
+                         "report": scan.report, "error": error, "target": target})
 
 
 @app.get("/api/scans/{scan_id}/events")
