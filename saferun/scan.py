@@ -253,9 +253,10 @@ async def fetch(s: Session) -> bool:
             return False
     elif t.kind == "npm":
         spec = shlex.quote(t.name + (f"@{t.version}" if t.version else ""))
-        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error >/tmp/pack.txt 2>&1 && "
-                            f"tar xzf $(tail -1 /tmp/pack.txt) --strip-components=1 && rm -f *.tgz; "
-                            f"rc=$?; cat /tmp/pack.txt; exit $rc", timeout=120)
+        # stderr apart: npm's notices ("new major version available") must not be read as the file name
+        result = await s.sh(f"mkdir -p {p} && cd {p} && npm pack {spec} --loglevel error --no-update-notifier "
+                            f">/tmp/pack.txt 2>/tmp/pack.err && tar xzf ./*.tgz --strip-components=1 && rm -f ./*.tgz; "
+                            f"rc=$?; cat /tmp/pack.err; exit $rc", timeout=120)
         if result.exit_code != 0:
             s.fetch_error = fetch_problem("npm", result.output, t.version)
             return False
