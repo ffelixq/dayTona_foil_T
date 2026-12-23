@@ -255,6 +255,18 @@ function verdict(r) {
     }
     li.append(text); list.append(li);
   }
+  // AI read of text that tells an AI assistant what to do (SKILL.md, CLAUDE.md…). Shown beside
+  // the verdict; it never changes it.
+  const ins = r.instructions;
+  if (ins) {
+    for (const c of ins.concerns || []) {
+      const li = el("li"); li.append(el("span", "sev suspicious", "AI text"));
+      li.append(el("span", null, `${c.file}: “${c.quote}” ${c.why || ""}`)); list.append(li);
+    }
+    if (!(ins.concerns || []).length) list.append(el("li", "dim", ins.reviewed
+      ? `Read ${ins.files} file${ins.files === 1 ? "" : "s"} of instructions for AI assistants: nothing tries to steer an assistant.`
+      : `Couldn't fully read ${ins.files} file${ins.files === 1 ? "" : "s"} of instructions for AI assistants, so they weren't checked.`));
+  }
   for (const b of r.bait || []) if (!$("decoys").querySelector(`[data-key="${b.key}"]`)) $("decoys").append(decoy(b.key, upper(b.label), b.path, "Untouched"));
   if ((r.bait || []).length) { plant(); tally(); }
   for (const n of r.notes || []) list.append(el("li", "dim", n));
