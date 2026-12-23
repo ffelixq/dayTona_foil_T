@@ -63,6 +63,7 @@ def settings() -> dict[str, Any]:
         "ai": LLMConfig.from_env() is not None,
         "max_running": int(os.environ.get("SAFERUN_MAX_RUNNING", "2")),
         "per_ip_per_hour": int(os.environ.get("SAFERUN_PER_IP_PER_HOUR", "6")),
+        "per_day": int(os.environ.get("SAFERUN_PER_DAY", "60")),   # all visitors together
         "demos": sorted(p.name for p in DEMO_DIR.iterdir() if p.is_dir() and not p.name.startswith("_"))
         if DEMO_DIR.exists() else [],
     }
@@ -140,6 +141,7 @@ def resolve_versions(body: CompareRequest, cfg: dict) -> tuple[Target, str, list
 app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None)
 SCANS: dict[str, Scan] = {}
 RECENT: dict[str, list[float]] = {}
+DAILY: list[float] = []      # start times of checks in the last 24 hours, all visitors
 _running = 0
 
 
@@ -356,17 +358,40 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
                                        if target.kind != "local" else f"demo:{target.name}"}, "runner": runner}
 
 
+def client_ip(request: Request) -> str:
+    """The visitor's address. Behind a host's proxy (SAFERUN_PROXY_HOPS=1 on Render) it is the
+    entry that proxy appended to X-Forwarded-For, counted from the right, because anything to its
+    left was written by the visitor and can be faked."""
+    hops = int(os.environ.get("SAFERUN_PROXY_HOPS", "0") or 0)
+    direct = request.client.host if request.client else "unknown"
+    if hops <= 0:
+        return direct
+    chain = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+    return chain[-hops] if len(chain) >= hops else direct
+
+
+def _daily_cap_hit(cfg: dict) -> bool:
+    now = time.time()
+    while DAILY and now - DAILY[0] > 86400:
+        DAILY.pop(0)
+    if len(DAILY) >= cfg["per_day"]:
+        return True
+    DAILY.append(now)
+    return False
+
+
 def _admit(request: Request, cfg: dict, runner: str) -> None:
-    host = request.client.host if request.client else ""
+    host = client_ip(request)
     if runner == "local" and host not in LOOPBACK:
         raise HTTPException(403, "Local demo mode only works on the machine running SafeRun.")
     if cfg["disabled"]:
         raise HTTPException(503, "SafeRun is paused right now. Please try again later.")
     if _running >= cfg["max_running"]:
         raise HTTPException(429, "All sandboxes are busy. Please try again in a minute.")
-    ip = request.client.host if request.client else "unknown"
-    if _rate_limited(ip, cfg):
+    if _rate_limited(host, cfg):
         raise HTTPException(429, "You've hit the hourly limit for checks. Please try again later.")
+    if _daily_cap_hit(cfg):
+        raise HTTPException(429, "SafeRun has used today's free checks. Please try again tomorrow, or watch a recorded run.")
 
 
 @app.post("/api/scans/{scan_id}/fix", status_code=201)

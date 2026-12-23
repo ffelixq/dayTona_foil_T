@@ -14,6 +14,7 @@ def client(monkeypatch):
     monkeypatch.delenv("SAFERUN_DISABLED", raising=False)
     appmod.SCANS.clear()
     appmod.RECENT.clear()
+    appmod.DAILY.clear()
 
     async def fake_run(scan):
         await scan.emit({"type": "stage", "stage": "fetch", "state": "running", "note": "x"})
@@ -123,3 +124,16 @@ def test_demo_download_and_its_check(client):
 def test_download_links_need_live_sandboxes(client):
     r = client.post("/api/scans", json={"target": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"})
     assert r.status_code == 400 and "switched off" in r.json()["detail"]
+
+
+def test_proxy_address_and_daily_cap(client, monkeypatch):
+    from starlette.requests import Request
+    req = Request({"type": "http", "client": ("10.0.0.1", 1), "headers": [(b"x-forwarded-for", b"6.6.6.6, 1.2.3.4")]})
+    assert appmod.client_ip(req) == "10.0.0.1"
+    monkeypatch.setenv("SAFERUN_PROXY_HOPS", "1")
+    assert appmod.client_ip(req) == "1.2.3.4"        # the visitor-written 6.6.6.6 is ignored
+    monkeypatch.delenv("SAFERUN_PROXY_HOPS")
+    monkeypatch.setenv("SAFERUN_PER_DAY", "1")
+    assert client.post("/api/scans", json={"target": "demo:tidy-todo"}).status_code == 201
+    r = client.post("/api/scans", json={"target": "demo:tidy-todo"})
+    assert r.status_code == 429 and "today" in r.json()["detail"]
