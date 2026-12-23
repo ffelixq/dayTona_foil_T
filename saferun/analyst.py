@@ -230,6 +230,9 @@ class Analyst:
         system = ("You explain a security check result to a non-technical person. The status is already decided; "
                   "never change it, never add facts that are not in the data, never promise the tool is 100% safe. "
                   "Never call the tool safe: a clean result means no concerns were found in this one run. "
+                  "The test ran in a disposable sandbox with fake secrets, and nothing it sent got out, so never say "
+                  "the reader's real secrets were exposed, or tell them to remove it or change passwords as if they "
+                  "had run it. Such advice must start with 'If you already installed it'. "
                   "Say what it claims to be, what it actually did, why that matters, and one practical next step. "
                   'Return {"headline": at most 14 words, "summary": 2-3 short sentences, '
                   '"next_step": one sentence, "cited": [event ids you relied on]}.')
@@ -247,6 +250,8 @@ class Analyst:
             return fallback, False
         if re.search(r"\bsafe\b", headline, re.I):
             headline = fallback["headline"]  # one run can't prove a tool safe; keep the standard wording
+        if verdict["status"] == "malicious":
+            next_step = fallback["next_step"]  # the advice that matters most is fixed, not left to the AI
         return {"headline": headline, "summary": summary, "next_step": next_step or fallback["next_step"],
                 "cited": cited}, True
 
