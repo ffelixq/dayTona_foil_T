@@ -74,6 +74,7 @@ class Session:
     proxy_id: int = 1
     notes: list[str] = field(default_factory=list)
     fetch_error: str = ""
+    trap_ok: bool = False
     timings: dict[str, float] = field(default_factory=dict)
     readme: str = ""
     manifests: str = ""
@@ -187,7 +188,7 @@ async def _firewall(s: Session) -> str:
     return "open"
 
 
-async def start_trap(s: Session) -> None:
+async def start_trap(s: Session) -> bool:
     sudo = "" if (await s.sh("id -u")).output.strip() == "0" else "sudo -n "
     args = f"{PROXY_PORT} {WORK}/egress.jsonl {WORK}/ca"
     if s.transparent:
@@ -198,9 +199,29 @@ async def start_trap(s: Session) -> None:
     for _ in range(20):
         ready = (await s.sh(f"grep -c ready {WORK}/egress.jsonl 2>/dev/null || true")).output.strip()
         if ready and ready != "0":
-            return
+            return True
         await asyncio.sleep(0.25)
-    s.notes.append("The traffic trap didn't start, so outbound requests were seen only as connection attempts.")
+    s.notes.append("The traffic trap didn't start, so SafeRun couldn't see what it tried to send.")
+    return False
+
+
+async def monitoring_works(s: Session, watcher: "Watcher") -> bool:
+    """Checked at the end of a run: a trap that never started or died (the code under test might
+    kill it) or a missing trace means SafeRun was partly blind, so the result can't be an all-clear."""
+    ok = True
+    if not s.trap_ok:
+        ok = False
+    elif not (await s.sh(f"pgrep -f '{WORK}/egress[.]py' >/dev/null && echo alive")).output.strip():
+        s.notes.append("The traffic trap stopped during the run (the code may have stopped it), so SafeRun "
+                       "couldn't see everything it tried to send.")
+        ok = False
+    for phase in watcher.parsers:
+        log = f"{WORK}/trace-{phase}.log"
+        if not (await s.sh(f"test -s {log} && echo yes")).output.strip():
+            s.notes.append(f"SafeRun's activity recorder didn't capture the {phase} step, so it couldn't see "
+                           "which files and programs that step used.")
+            ok = False
+    return ok
 
 
 async def plant_bait(s: Session) -> None:
@@ -537,7 +558,8 @@ async def run_scan(box: Box, target: Target, analyst: Analyst, emit: Emit, *,
     plan, plan_ai = await analyst.setup_plan(s.listing, s.readme, s.manifests)
     plan = plan or default_plan(s)
     run_completed = await run_it(s, watcher, plan, installed, interactive=interactive, stop=stop)
-    return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started,
+    monitored = await monitoring_works(s, watcher)
+    return await finish(s, run_completed=run_completed, monitoring_ok=monitored, started=started,
                         promise=promise, promise_ai=promise_ai, plan=plan, plan_ai=plan_ai, extra=extra)
 
 
@@ -577,7 +599,7 @@ async def lockdown(s: Session, network_ready: bool) -> bool:
         s.notes.append("The internet couldn't be fully locked for this demo. It is SafeRun's own demo project "
                        "and only talks to made-up .example addresses, so it ran with the traffic trap only.")
     await plant_bait(s)
-    await start_trap(s)
+    s.trap_ok = await start_trap(s)
     await s.stage("lockdown", "done")
     return True
 
@@ -770,9 +792,12 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
     installed = await install(s, watcher)
     plan = plan or default_plan(s)
     run_completed = await run_it(s, watcher, plan, installed, interactive=False, stop=None)
-    after = decide(s.events, promise, run_completed=run_completed, monitoring_ok=True,
+    monitored = await monitoring_works(s, watcher)
+    after = decide(s.events, promise, run_completed=run_completed, monitoring_ok=monitored,
                    labels={i.key: i.label for i in s.kit.items}).as_dict()
     comparison = compare(before, after, run_completed=run_completed)
+    if not monitored:
+        comparison["proved"] = False   # a re-run SafeRun couldn't fully watch proves nothing
     works = app_works(s)
     was_web = bool(before.get("visits")) or (before.get("plan") or {}).get("kind") == "web"
     if was_web and not (works and works["ok"] == works["total"] > 0):
@@ -781,7 +806,7 @@ async def run_fix(box: Box, target: Target, analyst: Analyst, emit: Emit, before
     comparison.update({"applied": True, "edits": shown, "ai": patch_ai, "download": bool(bundle),
                        "app_works": works or
                        ({"ok": 0, "total": max(1, len(before.get("visits") or []))} if was_web else None)})
-    return await finish(s, run_completed=run_completed, monitoring_ok=True, started=started, promise=promise,
+    return await finish(s, run_completed=run_completed, monitoring_ok=monitored, started=started, promise=promise,
                         plan=plan, extra={"fix": comparison})
 
 

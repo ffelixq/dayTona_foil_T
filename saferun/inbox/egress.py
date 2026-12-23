@@ -211,19 +211,27 @@ def handle_transparent_tls(conn, peer):
             pass
 
 
-def serve(port, handler):
+def listen(port):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
     listener.listen(64)
+    return listener
+
+
+def serve(listener, handler):
     while True:
         conn, peer = listener.accept()
         threading.Thread(target=handler, args=(conn, peer), daemon=True).start()
 
 
-def serve_dns(port):
+def dns_socket(port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", port))
+    return sock
+
+
+def serve_dns(sock):
     while True:
         data, peer = sock.recvfrom(2048)
         try:
@@ -248,14 +256,23 @@ def serve_dns(port):
 
 
 def main():
-    if "--transparent" in OPTIONS:
-        http_port, tls_port = (int(p) for p in OPTIONS["--transparent"].split(","))
-        threading.Thread(target=serve, args=(http_port, handle), daemon=True).start()
-        threading.Thread(target=serve, args=(tls_port, handle_transparent_tls), daemon=True).start()
-    if "--dns" in OPTIONS:
-        threading.Thread(target=serve_dns, args=(int(OPTIONS["--dns"]),), daemon=True).start()
+    # Bind every listener first and say "ready" only once all of them hold their ports, so a trap
+    # that can't listen (port taken, no permission) is never trusted.
+    try:
+        main_listener = listen(PORT)
+        extra = []
+        if "--transparent" in OPTIONS:
+            http_port, tls_port = (int(p) for p in OPTIONS["--transparent"].split(","))
+            extra += [(serve, listen(http_port), handle), (serve, listen(tls_port), handle_transparent_tls)]
+        if "--dns" in OPTIONS:
+            extra.append((serve_dns, dns_socket(int(OPTIONS["--dns"])), None))
+    except OSError as error:
+        record(kind="error", reason="trap could not listen: " + type(error).__name__)
+        sys.exit(1)
+    for loop, sock, handler in extra:
+        threading.Thread(target=loop, args=(sock, handler) if handler else (sock,), daemon=True).start()
     record(kind="ready", port=PORT, tls=bool(CA_DIR), transparent="--transparent" in OPTIONS, dns="--dns" in OPTIONS)
-    serve(PORT, handle)
+    serve(main_listener, handle)
 
 
 if __name__ == "__main__":

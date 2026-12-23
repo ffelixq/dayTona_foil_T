@@ -283,3 +283,17 @@ def test_only_a_proven_fix_can_be_tried(live):
     scan.report = {"fix": {"proved": True}}
     gone = live.post("/api/scans/feedfeedfeed/try", json={})
     assert gone.status_code == 404 and "no longer kept" in gone.json()["detail"]
+
+
+def test_a_trap_that_cannot_listen_is_never_an_all_clear():
+    import socket
+    blocker = socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", scanmod.PROXY_PORT))
+    blocker.listen(1)
+    try:
+        report, _ = check(str(DEMO))
+    finally:
+        blocker.close()
+    assert report["status"] == "incomplete"
+    assert any("traffic trap didn't start" in n for n in report["notes"])
