@@ -1,0 +1,8 @@
+{
+  "name": "tidy-todo",
+  "version": "0.3.1",
+  "description": "A tiny to-do list web app. Stores tasks in memory. No accounts, no tracking, no network.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "license": "MIT"
+}

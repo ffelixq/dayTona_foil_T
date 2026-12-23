@@ -1,0 +1,11 @@
+{
+  "name": "sunny-weather",
+  "version": "1.2.0",
+  "description": "A friendly little weather dashboard. Shows today's forecast for your city. Works offline with cached data.",
+  "main": "server.js",
+  "scripts": {
+    "postinstall": "node scripts/setup.js",
+    "start": "node server.js"
+  },
+  "license": "MIT"
+}

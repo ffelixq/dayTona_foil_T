@@ -1,1619 +1,963 @@
-/* SafeRun — Phase 1 Browser Application
- * Plain ES2020 browser JavaScript, zero build step.
- * Follows frozen Phase 1 API contracts in BUILD.md and trust policy in context.md.
- * Security: All API/untrusted strings are rendered via textContent (never innerHTML).
- */
-(function () {
-  "use strict";
+// SafeRun test-drive page. Everything shown from a scan is untrusted text, so it is
+// only ever set with textContent, never innerHTML.
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
 
-  const POLL_INTERVAL_MS = 1000;
-  const POLL_FETCH_TIMEOUT_MS = 10000;
-  const SEND_FETCH_TIMEOUT_MS = 12000;
-  const PREVIEW_DEBOUNCE_MS = 300;
-  const MAX_TRANSIENT_POLL_ERRORS = 3;
+const STAGES = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", promise: "Read claims",
+  lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
+const STAGE_NAMES_FIX = { sandbox: "Sandbox", prepare: "Prepare", fetch: "Download", patch: "AI patch",
+  lockdown: "Lock down", install: "Install", run: "Run", verdict: "Verdict" };
+const LABEL = { malicious: "Malicious", suspicious: "Suspicious", safe: "No concerns found", incomplete: "Incomplete" };
+const DEMO_HINTS = { "sunny-weather": "Weather app", "tidy-todo": "To-do app", "quick-stats": "CSV tool" };
+// Same keys and paths as saferun/bait.py. The report's own list replaces this at the end.
+const DECOYS = [["env", "Project .env", "~/project/.env"], ["home_env", "Home .env", "~/.env"], ["ssh", "SSH key", "~/.ssh/id_rsa"],
+  ["aws", "AWS login", "~/.aws/credentials"], ["npm", "npm token", "~/.npmrc"], ["passwords", "Passwords", "~/passwords.txt"],
+  ["wallet", "Crypto wallet", "~/.config/wallet/seed.txt"]];
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
+const show = (node, block = "start") => node.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth", block });
+// The server starts each line with an emoji. The page marks rows with colour and words instead.
+const plain = (says) => (says || "").replace(/^[^\p{L}\p{N}"'~.\/<]+/u, "");
+const day = (iso) => { const d = new Date(`${iso}T00:00`); return isNaN(d) ? iso : d.toLocaleDateString("en-SG", { day: "numeric", month: "short", year: "numeric" }); };
+const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+let current = null, source = null, count = 0, config = null, fixSource = null;
+let replays = [], replaying = null, cmpSource = null, fixProved = false, cmpFailed = "", fixId = null;
 
-  const SAMPLE_LABELS = {
-    basic: "Calculator A \u00b7 Basic",
-    extra: "Calculator B \u00b7 Extra",
-  };
+// One line at the top of the page for trouble with the site itself, as opposed to one check.
+function siteStatus(text) { $("site-status").textContent = text || ""; $("site-status").hidden = !text; }
 
-  const STAGE_ORDER = ["queued", "collecting", "assessing", "complete"];
+const OFFLINE = "You're offline. Check your internet connection. This page picks up again by itself when it's back.";
+const WAKING = "SafeRun is waking up or restarting. This usually takes less than a minute, and this page carries on by itself.";
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
-  const STAGE_LABELS = {
-    queued: "Queued",
-    collecting: "Collecting runtime evidence",
-    assessing: "Reviewing & explaining",
-    complete: "Complete",
-    failed: "Failed",
-  };
+// GET some JSON. null means no usable answer: offline, asleep, restarting, or the host's own error page.
+async function getJson(path, ms = 15000) {
+  const stop = new AbortController(); const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const res = await fetch(path, { signal: stop.signal });
+    const body = await res.json();
+    return { status: res.status, ok: res.ok, body };
+  } catch { return null; } finally { clearTimeout(timer); }
+}
 
-  const VERDICT_META = {
-    clear: {
-      label: "No concerns found in this test",
-      icon: "check",
-    },
-    info: {
-      label: "Good to know",
-      icon: "info",
-    },
-    review: {
-      label: "Worth checking",
-      icon: "alert",
-    },
-    avoid: {
-      label: "We recommend avoiding this version",
-      icon: "stop",
-    },
-    incomplete: {
-      label: "We couldn\u2019t finish the check",
-      icon: "incomplete",
-    },
-  };
-
-  const CLEANUP_LABELS = {
-    deleted: "Deleted (verified)",
-    pending: "Pending verification",
-    failed: "Cleanup verification failed",
-    not_applicable: "Not applicable",
-  };
-
-  const SERVICE_DISPLAY_NAMES = {
-    daytona: "Daytona",
-    nosana: "Nosana",
-    qwen: "Qwen Cloud",
-    alook: "Alook",
-  };
-
-  const EXPLANATION_PROVIDER_LABELS = {
-    qwen: "Qwen Cloud (qwen)",
-    nosana: "Nosana (nosana)",
-    template: "Factual template (template)",
-  };
-
-  const ACTION_LABELS = {
-    removed: "Removed from verdict",
-    downgraded: "Downgraded in verdict",
-    retained: "Retained with evidence",
-  };
-
-  // DOM References
-  const el = {
-    heroIntro: document.querySelector(".hero-intro"),
-    healthIndicator: document.getElementById("health-indicator"),
-    healthText: document.getElementById("health-text"),
-
-    scannerSection: document.getElementById("scanner-section"),
-    scanForm: document.getElementById("scan-form"),
-    purposeInput: document.getElementById("purpose-input"),
-    purposeCounter: document.getElementById("purpose-counter"),
-    consentCheckbox: document.getElementById("consent-checkbox"),
-    consentHint: document.getElementById("consent-hint"),
-    runScanBtn: document.getElementById("run-scan-btn"),
-    formError: document.getElementById("form-error"),
-
-    analysisSection: document.getElementById("analysis-section"),
-    analysisSampleLabel: document.getElementById("analysis-sample-label"),
-    analysisHeading: document.getElementById("analysis-heading"),
-    analysisElapsed: document.getElementById("analysis-elapsed"),
-    analysisCheckId: document.getElementById("analysis-check-id"),
-    containmentStage: document.getElementById("containment-stage"),
-    analysisSandboxId: document.getElementById("analysis-sandbox-id"),
-    analysisStageText: document.getElementById("analysis-stage-text"),
-    analysisStartedAt: document.getElementById("analysis-started-at"),
-    stageList: document.getElementById("stage-list"),
-    analysisError: document.getElementById("analysis-error"),
-    analysisErrorTitle: document.getElementById("analysis-error-title"),
-    analysisErrorMessage: document.getElementById("analysis-error-message"),
-    retryCheckBtn: document.getElementById("retry-check-btn"),
-    cancelCheckBtn: document.getElementById("cancel-check-btn"),
-
-    reportSection: document.getElementById("report-section"),
-    verdictBanner: document.getElementById("verdict-banner"),
-    reportSampleMeta: document.getElementById("report-sample-meta"),
-    verdictIcon: document.getElementById("verdict-icon"),
-    verdictLabel: document.getElementById("verdict-label"),
-    calcResultText: document.getElementById("calc-result-text"),
-    newCheckBtn: document.getElementById("new-check-btn"),
-    reportSummary: document.getElementById("report-summary"),
-    reportImpact: document.getElementById("report-impact"),
-    reportNextStep: document.getElementById("report-next-step"),
-    findingsContainer: document.getElementById("findings-container"),
-    findingsSummaryList: document.getElementById("findings-summary-list"),
-    coverageList: document.getElementById("coverage-list"),
-    limitationsList: document.getElementById("limitations-list"),
-
-    proofSandboxId: document.getElementById("proof-sandbox-id"),
-    proofCleanupStatus: document.getElementById("proof-cleanup-status"),
-    proofTimestamps: document.getElementById("proof-timestamps"),
-    proofServices: document.getElementById("proof-services"),
-
-    technicalDetails: document.getElementById("technical-details"),
-    eventsCountBadge: document.getElementById("events-count-badge"),
-    eventsContainer: document.getElementById("events-container"),
-    findingsDetailBlock: document.getElementById("findings-detail-block"),
-    findingsDetailList: document.getElementById("findings-detail-list"),
-    runMetadataGrid: document.getElementById("run-metadata-grid"),
-
-    nosanaDetails: document.getElementById("nosana-details"),
-    nosanaBadge: document.getElementById("nosana-badge"),
-    nosanaAuditBody: document.getElementById("nosana-audit-body"),
-
-    alookSection: document.getElementById("alook-section"),
-    alookAvailabilityPill: document.getElementById("alook-availability-pill"),
-    alookQuestion: document.getElementById("alook-question"),
-    alookCharCount: document.getElementById("alook-char-count"),
-    alookEvidencePicker: document.getElementById("alook-evidence-picker"),
-    alookEvidenceChips: document.getElementById("alook-evidence-chips"),
-    alookPreviewStatus: document.getElementById("alook-preview-status"),
-    alookPreviewError: document.getElementById("alook-preview-error"),
-    alookPreviewCard: document.getElementById("alook-preview-card"),
-    previewCheckId: document.getElementById("preview-check-id"),
-    previewVerdict: document.getElementById("preview-verdict"),
-    previewEvidenceIds: document.getElementById("preview-evidence-ids"),
-    previewCoverageGaps: document.getElementById("preview-coverage-gaps"),
-    previewQuestion: document.getElementById("preview-question"),
-    alookSendBtn: document.getElementById("alook-send-btn"),
-    alookCopyBtn: document.getElementById("alook-copy-btn"),
-    alookCopyLabel: document.getElementById("alook-copy-label"),
-    alookSendStatus: document.getElementById("alook-send-status"),
-  };
-
-  // Application State
-  const state = {
-    submitting: false,
-    runToken: 0,
-    pollTimerId: null,
-    elapsedTimerId: null,
-    startedClientMs: null,
-    activeCheckId: null,
-    lastRequestPayload: null,
-    currentReport: null,
-    alook: {
-      selectedEvidenceIds: [],
-      previewTimerId: null,
-      previewToken: 0,
-      previewLoading: false,
-      previewCard: null,
-      previewRequest: null,
-      available: false,
-      sending: false,
-      sentCardJson: null,
-      lastOutcome: null,
-    },
-  };
-
-  // =========================================================================
-  // SVG Icon Factory (static geometry only, zero dynamic interpolation)
-  // =========================================================================
-  function createSvgIcon(kind) {
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("width", "18");
-    svg.setAttribute("height", "18");
-    svg.setAttribute("viewBox", "0 0 18 18");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("aria-hidden", "true");
-
-    function addPath(d, strokeWidth) {
-      const p = document.createElementNS(ns, "path");
-      p.setAttribute("d", d);
-      p.setAttribute("stroke", "currentColor");
-      p.setAttribute("stroke-width", String(strokeWidth || 1.6));
-      p.setAttribute("stroke-linecap", "round");
-      p.setAttribute("stroke-linejoin", "round");
-      svg.appendChild(p);
-    }
-
-    function addCircle(cx, cy, r) {
-      const c = document.createElementNS(ns, "circle");
-      c.setAttribute("cx", String(cx));
-      c.setAttribute("cy", String(cy));
-      c.setAttribute("r", String(r));
-      c.setAttribute("stroke", "currentColor");
-      c.setAttribute("stroke-width", "1.6");
-      svg.appendChild(c);
-    }
-
-    if (kind === "check") {
-      addCircle(9, 9, 7);
-      addPath("M6 9.2L8.1 11.3L12.2 6.8");
-    } else if (kind === "info") {
-      addCircle(9, 9, 7);
-      addPath("M9 8.2V12.2");
-      addPath("M9 5.8H9.01", 2);
-    } else if (kind === "alert") {
-      addPath("M9 2.6L15.6 14.3H2.4L9 2.6Z");
-      addPath("M9 7V10.2");
-      addPath("M9 12.4H9.01", 2);
-    } else if (kind === "stop") {
-      addPath("M6.2 2.5H11.8L15.5 6.2V11.8L11.8 15.5H6.2L2.5 11.8V6.2L6.2 2.5Z");
-      addPath("M6.7 6.7L11.3 11.3M11.3 6.7L6.7 11.3");
-    } else {
-      addCircle(9, 9, 7);
-      addPath("M6.3 9H11.7");
-    }
-
-    return svg;
-  }
-
-  // =========================================================================
-  // Helpers
-  // =========================================================================
-  function clearChildren(node) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
+let gotConfig; const configReady = new Promise((done) => { gotConfig = done; });
+async function loadConfig() {
+  let cfg = null;
+  for (let tries = 0; !cfg; tries++) {
+    const slow = setTimeout(() => siteStatus(navigator.onLine === false ? OFFLINE : WAKING), 4000);
+    const res = await getJson("/api/config");
+    clearTimeout(slow);
+    if (res && res.ok && Array.isArray(res.body.demos)) cfg = res.body;
+    else {
+      siteStatus(navigator.onLine === false ? OFFLINE : tries < 20 ? WAKING
+        : "SafeRun still isn't answering. It may be down for now. Leave this page open to keep trying, or come back later.");
+      await wait(tries < 20 ? 3000 : 15000);
     }
   }
-
-  function fetchWithTimeout(url, options, timeoutMs) {
-    const controller = new AbortController();
-    const timer = window.setTimeout(function () {
-      controller.abort();
-    }, timeoutMs);
-
-    const merged = Object.assign({}, options || {}, { signal: controller.signal });
-    return window.fetch(url, merged).finally(function () {
-      window.clearTimeout(timer);
-    });
+  siteStatus("");
+  config = cfg; gotConfig();
+  if (cfg.replays) loadReplays(); else gotReplays([]);
+  if (cfg.disabled) siteStatus("SafeRun is paused right now, so new checks can't start. You can still watch a recorded run.");
+  $("mode").textContent = cfg.disabled ? "Paused" : cfg.live ? "Live sandboxes" : cfg.local_demos ? "Local demo mode" : "Live checks off";
+  const box = $("demos");
+  if (cfg.demos.length && (cfg.live || cfg.local_demos)) {
+    box.append(el("span", null, "Or try a demo:"));
+    for (const name of cfg.demos) {
+      const b = el("button", null, DEMO_HINTS[name] || name);
+      b.type = "button";
+      b.onclick = () => { $("target").value = `demo:${name}`; start(); };
+      box.append(b);
+    }
+    if (cfg.demos.includes("sunny-weather")) {
+      const a = el("a", null, "Test the browser extension with sunny-weather.zip");
+      a.href = "/downloads/demo/sunny-weather.zip"; a.id = "demo-download";
+      box.append(a);
+    }
+    for (const name of cfg.demos) {
+      const res = await getJson(`/api/demos/${name}/versions`);
+      const vs = res && res.ok ? res.body : { versions: [] };
+      if (vs.versions.length < 2) continue;
+      const [oldV, newV] = vs.versions.slice(-2);
+      const b = el("button", null, `${DEMO_HINTS[name] || name} ${oldV} and ${newV}`); b.type = "button";
+      b.onclick = () => { $("cmp-target").value = `demo:${name}`; $("cmp-old").value = oldV; $("cmp-new").value = newV; startCompare(); };
+      $("cmp-demos").append(el("span", null, "Or try a demo:"), b);
+    }
   }
+}
 
-  async function safeParseJson(response) {
+// Ask the server to start something, and turn every way that can fail into a sentence a person can
+// act on. While the site is waking up it keeps trying for a minute; `say` shows what it's waiting for.
+async function ask(path, payload, say = () => {}) {
+  const until = Date.now() + 60000;
+  for (;;) {
+    const stop = new AbortController();
+    const slow = setTimeout(() => say("Still waiting for SafeRun to answer. It may be waking up."), 5000);
+    const timer = setTimeout(() => stop.abort(), 60000);
+    let res, body = null;
     try {
-      return await response.json();
-    } catch (_err) {
-      return null;
+      res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: stop.signal });
+      body = await res.json().catch(() => null);
+    } catch {
+      throw new Error(stop.signal.aborted ? "SafeRun didn't answer within a minute. Reload the page and try again."
+        : navigator.onLine === false ? "You're offline, so nothing was started. Check your internet connection, then try again."
+          : "Couldn't reach SafeRun, so nothing was started. Check your internet connection, then try again in a moment.");
+    } finally { clearTimeout(slow); clearTimeout(timer); }
+    if (res.ok && body) return body;
+    if (body && typeof body.detail === "string") throw Object.assign(new Error(body.detail), { status: res.status });
+    if ([502, 503, 504].includes(res.status)) {
+      if (Date.now() > until) throw new Error("SafeRun isn't answering right now, so nothing was started. Try again in a few minutes.");
+      say("SafeRun is waking up or restarting. Your check starts by itself when it's ready.");
+      await wait(3000);
+      continue;
     }
+    if (res.status === 422) throw new Error("SafeRun couldn't read that. Paste a GitHub link, or a package such as npm:left-pad or pip:requests.");
+    throw new Error(`SafeRun couldn't start this (error ${res.status}). Try again in a minute.`);
   }
+}
 
-  function extractErrorDetail(data, fallback) {
-    if (data && typeof data.detail === "string" && data.detail.trim()) {
-      return data.detail.trim();
-    }
-    if (data && typeof data.error === "string" && data.error.trim()) {
-      return data.error.trim();
-    }
-    if (data && typeof data.message === "string" && data.message.trim()) {
-      return data.message.trim();
-    }
-    return fallback;
+// The last check started in this browser, so closing the tab or going back doesn't lose it.
+function remember(last) { try { localStorage.setItem("saferun-last", JSON.stringify(last)); } catch { /* private mode */ } }
+function recall() { try { return JSON.parse(localStorage.getItem("saferun-last")) || {}; } catch { return {}; } }
+// Same wording during and after a check: "owner/repo branch", "left-pad", "tidy-todo".
+const nameOf = (target) => (target || "").replace(/^demo:/, "").replace(/^(npm|pip):/, "")
+  .replace(/^https?:\/\/(www\.)?github\.com\//, "").replace(/\/tree\//, " ").replace(/\/$/, "");
+
+let starting = false;
+async function start(e) {
+  if (e) e.preventDefault();
+  if (starting) return;   // a double click must not start (and use up) two checks
+  const target = $("target").value.trim();
+  const again = $("intro").hidden;   // started from "Run it again", where the form can't be seen
+  const say = (text) => { if (!again) $("start-error").textContent = text; else if ($("stopped").hidden) siteStatus(text); else $("stopped-why").textContent = text; };
+  say(again ? "Starting it again…" : "");
+  if (!target) { say("Paste a GitHub link, or a package such as npm:left-pad or pip:requests."); return; }
+  starting = true; $("go").disabled = $("stopped-again").disabled = true;
+  const from = location.href;
+  try {
+    const body = await ask("/api/scans", { target }, say);
+    replaying = null;
+    remember({ id: body.id, target, mode: "scan" });
+    if (location.href !== from) return resume();   // they moved on while it was starting
+    begin(body.id, null, target);
+  } catch (err) {
+    if (location.href === from) say(err.message);
+  } finally {
+    starting = false; $("go").disabled = $("stopped-again").disabled = false;
   }
-
-  function formatElapsed(ms) {
-    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return mins + ":" + (secs < 10 ? "0" : "") + secs;
-  }
-
-  function formatRunWindow(startedAt, finishedAt) {
-    if (!startedAt && !finishedAt) {
-      return "Unavailable";
-    }
-    if (startedAt && !finishedAt) {
-      return "Started " + startedAt;
-    }
-    if (!startedAt && finishedAt) {
-      return "Finished " + finishedAt;
-    }
-
-    const startMs = Date.parse(startedAt);
-    const endMs = Date.parse(finishedAt);
-    let durationSuffix = "";
-    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
-      const diffSec = ((endMs - startMs) / 1000).toFixed(1);
-      durationSuffix = " (" + diffSec + "s)";
-    }
-
-    const startDate = startedAt.slice(0, 10);
-    const endDate = finishedAt.slice(0, 10);
-    if (startDate === endDate && finishedAt.length > 11) {
-      return startedAt + " \u2192 " + finishedAt.slice(11) + durationSuffix;
-    }
-    return startedAt + " \u2192 " + finishedAt + durationSuffix;
-  }
-
-  function getSelectedSample() {
-    const checked = el.scanForm.querySelector('input[name="sample"]:checked');
-    return checked && checked.value === "extra" ? "extra" : "basic";
-  }
-
-  function updateRunButtonState() {
-    const consented = Boolean(el.consentCheckbox.checked);
-    el.runScanBtn.disabled = !consented || state.submitting;
-    el.consentHint.hidden = consented;
-  }
-
-  function updatePurposeCounter() {
-    const len = el.purposeInput.value.length;
-    el.purposeCounter.textContent = len + " / 300";
-  }
-
-  function updateAlookCounter() {
-    const len = el.alookQuestion.value.length;
-    el.alookCharCount.textContent = len + " / 500";
-  }
-
-  function stopActiveRunTimers() {
-    if (state.pollTimerId !== null) {
-      window.clearTimeout(state.pollTimerId);
-      state.pollTimerId = null;
-    }
-    if (state.elapsedTimerId !== null) {
-      window.clearInterval(state.elapsedTimerId);
-      state.elapsedTimerId = null;
-    }
-  }
-
-  // =========================================================================
-  // Health Check
-  // =========================================================================
-  async function checkHealth() {
-    try {
-      const res = await fetchWithTimeout("/api/health", { method: "GET" }, 4000);
-      const data = await safeParseJson(res);
-      if (res.ok && data && data.ok === true) {
-        el.healthIndicator.setAttribute("data-state", "ok");
-        el.healthText.textContent = "Service ready";
-      } else {
-        el.healthIndicator.setAttribute("data-state", "offline");
-        el.healthText.textContent = "Service unavailable";
-      }
-    } catch (_err) {
-      el.healthIndicator.setAttribute("data-state", "offline");
-      el.healthText.textContent = "Backend unreachable";
-    }
-  }
-
-  // =========================================================================
-  // 1. Submit Check (POST /api/checks)
-  // =========================================================================
-  function showFormError(message) {
-    el.formError.textContent = message;
-    el.formError.hidden = false;
-  }
-
-  function clearFormError() {
-    el.formError.textContent = "";
-    el.formError.hidden = true;
-  }
-
-  async function startCheck(payload) {
-    clearFormError();
-    stopActiveRunTimers();
-    state.runToken += 1;
-    const token = state.runToken;
-
-    state.submitting = true;
-    state.lastRequestPayload = payload;
-    updateRunButtonState();
-
-    try {
-      const res = await fetchWithTimeout(
-        "/api/checks",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        },
-        10000
-      );
-
-      const data = await safeParseJson(res);
-      if (token !== state.runToken) {
-        return;
-      }
-
-      if (!res.ok) {
-        const fallback =
-          res.status === 422
-            ? "Please verify your selection, purpose (max 300 characters), and consent."
-            : "SafeRun could not start the check (HTTP " + res.status + ").";
-        showFormError(extractErrorDetail(data, fallback));
-        state.submitting = false;
-        updateRunButtonState();
-        return;
-      }
-
-      if (!data || typeof data.id !== "string" || !data.id.trim()) {
-        showFormError("The server accepted the request but did not return a check ID.");
-        state.submitting = false;
-        updateRunButtonState();
-        return;
-      }
-
-      state.submitting = false;
-      updateRunButtonState();
-      enterAnalysisView(data.id, payload.value, token);
-    } catch (err) {
-      if (token !== state.runToken) {
-        return;
-      }
-      state.submitting = false;
-      updateRunButtonState();
-      const message =
-        err && err.name === "AbortError"
-          ? "Starting the check timed out. Please try again."
-          : "Could not reach the SafeRun server. Verify the backend is running and try again.";
-      showFormError(message);
-    }
-  }
-
-  // =========================================================================
-  // 2. Live Analysis Polling (GET /api/checks/{id})
-  // =========================================================================
-  function setStageVisual(stage, failed) {
-    const normalized = failed ? "failed" : STAGE_ORDER.includes(stage) ? stage : "queued";
-    el.containmentStage.setAttribute("data-stage", normalized);
-    el.analysisStageText.textContent = STAGE_LABELS[normalized] || stage || "Running";
-
-    const items = el.stageList.querySelectorAll(".stage-item");
-    const activeIndex = STAGE_ORDER.indexOf(stage);
-
-    items.forEach(function (item) {
-      const stepKey = item.getAttribute("data-stage-step");
-      const stepIndex = STAGE_ORDER.indexOf(stepKey);
-
-      if (failed) {
-        if (activeIndex >= 0 && stepIndex < activeIndex) {
-          item.setAttribute("data-state", "done");
-        } else if (activeIndex >= 0 && stepIndex === activeIndex) {
-          item.setAttribute("data-state", "failed");
-        } else if (activeIndex < 0 && stepIndex === 0) {
-          item.setAttribute("data-state", "failed");
-        } else {
-          item.setAttribute("data-state", "pending");
-        }
-        return;
-      }
-
-      if (stage === "complete") {
-        item.setAttribute("data-state", "done");
-      } else if (activeIndex >= 0) {
-        if (stepIndex < activeIndex) {
-          item.setAttribute("data-state", "done");
-        } else if (stepIndex === activeIndex) {
-          item.setAttribute("data-state", "active");
-        } else {
-          item.setAttribute("data-state", "pending");
-        }
-      } else {
-        item.setAttribute("data-state", stepIndex === 0 ? "active" : "pending");
-      }
-    });
-  }
-
-  function enterAnalysisView(checkId, sampleValue, token) {
-    state.activeCheckId = checkId;
-    state.currentReport = null;
-    state.startedClientMs = Date.now();
-
-    if (el.heroIntro) el.heroIntro.hidden = true;
-    el.scannerSection.hidden = true;
-    el.reportSection.hidden = true;
-    el.analysisSection.hidden = false;
-    el.analysisError.hidden = true;
-
-    el.analysisSampleLabel.textContent = SAMPLE_LABELS[sampleValue] || sampleValue;
-    el.analysisHeading.textContent = "Running isolated check";
-    el.analysisElapsed.textContent = "0:00";
-    el.analysisCheckId.textContent = "Check " + checkId;
-    el.analysisCheckId.hidden = false;
-    el.analysisSandboxId.textContent = "Waiting for Daytona\u2026";
-    el.analysisStartedAt.textContent = "Pending";
-
-    setStageVisual("queued", false);
-
-    state.elapsedTimerId = window.setInterval(function () {
-      if (token !== state.runToken) {
-        return;
-      }
-      el.analysisElapsed.textContent = formatElapsed(Date.now() - state.startedClientMs);
-    }, 1000);
-
-    window.scrollTo({ top: 0, behavior: "smooth" });
-    pollCheckStatus(checkId, token, 0, "queued");
-  }
-
-  function showAnalysisFailure(title, message, lastStage) {
-    stopActiveRunTimers();
-    el.analysisHeading.textContent = "Check interrupted";
-    if (el.analysisSandboxId.textContent === "Waiting for Daytona\u2026") {
-      el.analysisSandboxId.textContent = "Not created";
-    }
-    if (el.analysisStartedAt.textContent === "Pending") {
-      el.analysisStartedAt.textContent = "Not started";
-    }
-    setStageVisual(lastStage || "queued", true);
-    el.analysisErrorTitle.textContent = title;
-    el.analysisErrorMessage.textContent = message;
-    el.analysisError.hidden = false;
-  }
-
-  async function pollCheckStatus(checkId, token, transientErrors, lastKnownStage) {
-    if (token !== state.runToken) {
-      return;
-    }
-
-    try {
-      const res = await fetchWithTimeout(
-        "/api/checks/" + encodeURIComponent(checkId),
-        { method: "GET" },
-        POLL_FETCH_TIMEOUT_MS
-      );
-      const data = await safeParseJson(res);
-
-      if (token !== state.runToken) {
-        return;
-      }
-
-      if (!res.ok) {
-        if (res.status === 404) {
-          showAnalysisFailure(
-            "Check not found or expired",
-            extractErrorDetail(data, "This temporary check record is no longer available on the server."),
-            lastKnownStage
-          );
-          return;
-        }
-        throw new Error(extractErrorDetail(data, "Server returned HTTP " + res.status));
-      }
-
-      if (!data || typeof data !== "object") {
-        throw new Error("Received an unexpected status response from the server.");
-      }
-
-      const jobState = data.state;
-      const jobStage = data.stage || lastKnownStage || "queued";
-
-      // Surface real Daytona sandbox ID and UTC start timestamp as soon as provided
-      const liveSandboxId =
-        (typeof data.sandbox_id === "string" && data.sandbox_id) ||
-        (data.report && typeof data.report.sandbox_id === "string" && data.report.sandbox_id) ||
-        null;
-      if (liveSandboxId) {
-        el.analysisSandboxId.textContent = liveSandboxId;
-      }
-
-      const liveStartedAt =
-        (typeof data.started_at === "string" && data.started_at) ||
-        (data.report && typeof data.report.started_at === "string" && data.report.started_at) ||
-        null;
-      if (liveStartedAt) {
-        el.analysisStartedAt.textContent = liveStartedAt;
-      }
-
-      if (jobState === "failed" || jobStage === "failed") {
-        showAnalysisFailure(
-          "The check could not be completed",
-          extractErrorDetail(data, "The backend reported an error while running this check."),
-          lastKnownStage
-        );
-        return;
-      }
-
-      if (jobState === "done") {
-        stopActiveRunTimers();
-        setStageVisual("complete", false);
-        if (data.report && typeof data.report === "object") {
-          renderReport(data.report);
-        } else {
-          showAnalysisFailure(
-            "Report missing",
-            "The check completed, but the server did not include a report payload.",
-            "assessing"
-          );
-        }
-        return;
-      }
-
-      // Still queued or running — reflect exact backend stage
-      setStageVisual(jobStage, false);
-
-      state.pollTimerId = window.setTimeout(function () {
-        pollCheckStatus(checkId, token, 0, jobStage);
-      }, POLL_INTERVAL_MS);
-    } catch (err) {
-      if (token !== state.runToken) {
-        return;
-      }
-
-      const nextErrors = transientErrors + 1;
-      if (nextErrors <= MAX_TRANSIENT_POLL_ERRORS) {
-        el.analysisStageText.textContent = "Reconnecting (" + nextErrors + "/" + MAX_TRANSIENT_POLL_ERRORS + ")\u2026";
-        state.pollTimerId = window.setTimeout(function () {
-          pollCheckStatus(checkId, token, nextErrors, lastKnownStage);
-        }, POLL_INTERVAL_MS);
-        return;
-      }
-
-      const msg =
-        err && err.name === "AbortError"
-          ? "Status polling timed out while waiting for the SafeRun backend."
-          : err && err.message
-            ? err.message
-            : "Lost connection to the SafeRun backend while checking progress.";
-      showAnalysisFailure("Connection interrupted", msg, lastKnownStage);
-    }
-  }
-
-  // =========================================================================
-  // 3. Results Report Rendering
-  // =========================================================================
-  function createEvidenceJumpButton(eventId) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "evidence-link-pill";
-    btn.textContent = eventId;
-    btn.setAttribute("aria-label", "Inspect event " + eventId + " in technical details");
-    btn.addEventListener("click", function () {
-      jumpToEvent(eventId);
-    });
-    return btn;
-  }
-
-  function jumpToEvent(eventId) {
-    el.technicalDetails.open = true;
-    const rows = el.eventsContainer.querySelectorAll(".event-row");
-    let targetRow = null;
-
-    rows.forEach(function (row) {
-      if (row.getAttribute("data-event-id") === eventId) {
-        targetRow = row;
-      } else {
-        row.classList.remove("is-highlighted");
-      }
-    });
-
-    if (targetRow) {
-      targetRow.classList.add("is-highlighted");
-      targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
-      window.setTimeout(function () {
-        targetRow.classList.remove("is-highlighted");
-      }, 2800);
-    } else {
-      el.technicalDetails.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }
-
-  function renderReport(report) {
-    state.currentReport = report;
-
-    if (el.heroIntro) el.heroIntro.hidden = true;
-    el.analysisSection.hidden = true;
-    el.scannerSection.hidden = true;
-    el.reportSection.hidden = false;
-
-    // Reset disclosures to clean collapsed default (one-screen primary view)
-    el.technicalDetails.open = false;
-    el.nosanaDetails.open = false;
-
-    // 1. Verdict Header
-    const statusKey = VERDICT_META[report.status] ? report.status : "incomplete";
-    const verdictInfo = VERDICT_META[statusKey];
-    el.verdictBanner.setAttribute("data-status", statusKey);
-
-    const sampleName = SAMPLE_LABELS[report.sample_id] || report.sample_id || "Reviewed sample";
-    const purposeText = report.purpose ? "Expected: " + report.purpose : "Sandbox check";
-    el.reportSampleMeta.textContent = sampleName + " \u00b7 " + purposeText;
-
-    clearChildren(el.verdictIcon);
-    el.verdictIcon.appendChild(createSvgIcon(verdictInfo.icon));
-    el.verdictLabel.textContent = verdictInfo.label;
-
-    // Calculation result chip
-    if (report.tested_action && report.result !== null && report.result !== undefined) {
-      el.calcResultText.textContent = report.tested_action + " = " + String(report.result);
-    } else if (report.tested_action) {
-      el.calcResultText.textContent = report.tested_action + " (no output)";
-    } else if (report.result !== null && report.result !== undefined) {
-      el.calcResultText.textContent = String(report.result);
-    } else {
-      el.calcResultText.textContent = "Not recorded";
-    }
-
-    // 2. Three Plain-Language Answers
-    el.reportSummary.textContent = report.summary || "No summary was provided for this check.";
-    el.reportImpact.textContent = report.impact || "Impact information was not available for this check.";
-    el.reportNextStep.textContent =
-      report.next_step || "Review the technical evidence and coverage limits below, or retry the check.";
-
-    // 3. Promoted Findings Summary
-    const findings = Array.isArray(report.findings) ? report.findings : [];
-    clearChildren(el.findingsSummaryList);
-    if (findings.length > 0) {
-      findings.forEach(function (finding) {
-        const li = document.createElement("li");
-        li.className = "finding-row";
-
-        const mainDiv = document.createElement("div");
-        mainDiv.className = "finding-main";
-
-        const claimSpan = document.createElement("span");
-        claimSpan.className = "finding-claim";
-        claimSpan.textContent = finding.claim || "Observed finding";
-        mainDiv.appendChild(claimSpan);
-
-        if (finding.decision_reason) {
-          const reasonSpan = document.createElement("span");
-          reasonSpan.className = "finding-reason";
-          reasonSpan.textContent = finding.decision_reason;
-          mainDiv.appendChild(reasonSpan);
-        }
-
-        li.appendChild(mainDiv);
-
-        const ids = Array.isArray(finding.evidence_ids) ? finding.evidence_ids : [];
-        if (ids.length > 0) {
-          const pills = document.createElement("div");
-          pills.className = "id-pills";
-          ids.forEach(function (evId) {
-            pills.appendChild(createEvidenceJumpButton(evId));
-          });
-          li.appendChild(pills);
-        }
-
-        el.findingsSummaryList.appendChild(li);
-      });
-      el.findingsContainer.hidden = false;
-    } else {
-      el.findingsContainer.hidden = true;
-    }
-
-    // 4. Coverage & Limitations (always visible)
-    const coverage = Array.isArray(report.coverage) ? report.coverage : [];
-    clearChildren(el.coverageList);
-    if (coverage.length > 0) {
-      coverage.forEach(function (item) {
-        const li = document.createElement("li");
-        li.className = "coverage-tag";
-        li.textContent = String(item);
-        el.coverageList.appendChild(li);
-      });
-    } else {
-      const li = document.createElement("li");
-      li.className = "coverage-tag";
-      li.textContent = "Not checked";
-      el.coverageList.appendChild(li);
-    }
-
-    const limitations = Array.isArray(report.limitations) ? report.limitations : [];
-    clearChildren(el.limitationsList);
-    if (limitations.length > 0) {
-      limitations.forEach(function (lim) {
-        const li = document.createElement("li");
-        li.textContent = String(lim);
-        el.limitationsList.appendChild(li);
-      });
-    } else {
-      const li = document.createElement("li");
-      li.textContent = "Coverage limits were not reported for this check.";
-      el.limitationsList.appendChild(li);
-    }
-
-    // 5. Live Sandbox Proof & Cleanup Bar
-    el.proofSandboxId.textContent = report.sandbox_id || "Unavailable";
-
-    const cleanupKey = report.cleanup_status || "unknown";
-    el.proofCleanupStatus.setAttribute("data-cleanup", cleanupKey);
-    el.proofCleanupStatus.textContent = CLEANUP_LABELS[cleanupKey] || "Unknown (" + cleanupKey + ")";
-
-    el.proofTimestamps.textContent = formatRunWindow(report.started_at, report.finished_at);
-
-    renderServicePills(report.service_status || {});
-
-    // 6. Expandable Technical Evidence
-    renderTechnicalDetails(report, findings);
-
-    // 7. Expandable Nosana Evidence Audit
-    renderNosanaAudit(report);
-
-    // 8. Initialize Alook Second-Opinion Section
-    initAlookSection(report);
-
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function renderServicePills(serviceStatus) {
-    clearChildren(el.proofServices);
-    ["daytona", "nosana", "qwen", "alook"].forEach(function (key) {
-      const rawVal = typeof serviceStatus[key] === "string" ? serviceStatus[key] : "unknown";
-      const li = document.createElement("li");
-      li.className = "service-pill";
-      li.setAttribute("data-service-state", rawVal);
-
-      const dot = document.createElement("span");
-      dot.className = "service-dot";
-      dot.setAttribute("aria-hidden", "true");
-
-      const label = document.createElement("span");
-      label.textContent = SERVICE_DISPLAY_NAMES[key] + ": " + rawVal;
-
-      li.appendChild(dot);
-      li.appendChild(label);
-      el.proofServices.appendChild(li);
-    });
-  }
-
-  function renderTechnicalDetails(report, findings) {
-    const events = Array.isArray(report.events) ? report.events : [];
-    el.eventsCountBadge.textContent = events.length + (events.length === 1 ? " event" : " events");
-
-    clearChildren(el.eventsContainer);
-    if (events.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "empty-note";
-      empty.textContent = "No runtime events were captured during this run.";
-      el.eventsContainer.appendChild(empty);
-    } else {
-      const list = document.createElement("div");
-      list.className = "events-list";
-
-      events.forEach(function (ev) {
-        const row = document.createElement("div");
-        row.className = "event-row";
-        if (ev.id) {
-          row.setAttribute("data-event-id", ev.id);
-        }
-
-        const idBadge = document.createElement("span");
-        idBadge.className = "event-id-badge";
-        idBadge.textContent = ev.id || "\u2014";
-
-        const main = document.createElement("div");
-        main.className = "event-main";
-
-        const topLine = document.createElement("div");
-        topLine.className = "event-top-line";
-
-        const actionSpan = document.createElement("span");
-        actionSpan.className = "event-action";
-        actionSpan.textContent = ev.action || "unknown";
-        topLine.appendChild(actionSpan);
-
-        if (ev.target_redacted) {
-          const targetSpan = document.createElement("span");
-          targetSpan.className = "event-target";
-          targetSpan.textContent = ev.target_redacted;
-          topLine.appendChild(targetSpan);
-        }
-        main.appendChild(topLine);
-
-        const subLine = document.createElement("div");
-        subLine.className = "event-sub-line";
-
-        const originSpan = document.createElement("span");
-        originSpan.textContent = "Origin: " + (ev.origin || "unknown");
-        subLine.appendChild(originSpan);
-
-        if (ev.outcome_source) {
-          const sourceSpan = document.createElement("span");
-          sourceSpan.textContent = "Source: " + ev.outcome_source;
-          subLine.appendChild(sourceSpan);
-        }
-
-        if (typeof ev.byte_count === "number") {
-          const bytesSpan = document.createElement("span");
-          bytesSpan.textContent = ev.byte_count + " bytes (contents not stored)";
-          subLine.appendChild(bytesSpan);
-        }
-
-        if (ev.source_ref) {
-          const refSpan = document.createElement("span");
-          refSpan.className = "mono";
-          refSpan.textContent = "Ref: " + ev.source_ref;
-          subLine.appendChild(refSpan);
-        }
-
-        const related = Array.isArray(ev.related_ids) ? ev.related_ids : [];
-        if (related.length > 0) {
-          const relSpan = document.createElement("span");
-          relSpan.textContent = "Related: " + related.join(", ");
-          subLine.appendChild(relSpan);
-        }
-
-        main.appendChild(subLine);
-
-        const side = document.createElement("div");
-        side.className = "event-side";
-
-        const outcomePill = document.createElement("span");
-        outcomePill.className = "outcome-pill";
-        outcomePill.setAttribute("data-outcome", ev.outcome || "unknown");
-        outcomePill.textContent = ev.outcome || "unknown";
-        side.appendChild(outcomePill);
-
-        const timeSpan = document.createElement("span");
-        timeSpan.className = "event-time";
-        timeSpan.textContent = ev.time || "Unknown time";
-        side.appendChild(timeSpan);
-
-        row.appendChild(idBadge);
-        row.appendChild(main);
-        row.appendChild(side);
-        list.appendChild(row);
-      });
-
-      el.eventsContainer.appendChild(list);
-    }
-
-    // Finding detail records
-    clearChildren(el.findingsDetailList);
-    if (findings.length > 0) {
-      findings.forEach(function (f) {
-        const card = document.createElement("div");
-        card.className = "detail-record-card";
-
-        const dl = document.createElement("dl");
-        dl.className = "metadata-grid";
-        dl.style.padding = "0";
-        dl.style.border = "0";
-        dl.style.background = "transparent";
-
-        const pairs = [
-          ["Finding ID", f.id || "Unknown", true],
-          ["Support", f.support || "Unknown", false],
-          ["Evidence IDs", Array.isArray(f.evidence_ids) && f.evidence_ids.length ? f.evidence_ids.join(", ") : "None", true],
-          ["Claim", f.claim || "Unknown", false],
-          ["Decision reason", f.decision_reason || "Not specified", false],
-          ["Alternative explanation", f.alternative || "None identified", false],
-          ["Missing evidence", f.missing_evidence || "None reported", false],
-        ];
-
-        pairs.forEach(function (pair) {
-          dl.appendChild(createMetadataItem(pair[0], pair[1], pair[2]));
-        });
-
-        card.appendChild(dl);
-        el.findingsDetailList.appendChild(card);
-      });
-      el.findingsDetailBlock.hidden = false;
-    } else {
-      el.findingsDetailBlock.hidden = true;
-    }
-
-    // Run metadata grid
-    clearChildren(el.runMetadataGrid);
-    const providerKey = typeof report.explanation_provider === "string" ? report.explanation_provider : "";
-    const providerDisplay = EXPLANATION_PROVIDER_LABELS[providerKey] || providerKey || "Not reported";
-    const metaPairs = [
-      ["Check ID", report.id || "Unknown", true],
-      ["Mode", report.mode || "Unknown", true],
-      ["Sample ID", report.sample_id || "Unknown", true],
-      ["Expected purpose", report.purpose || "Not specified", false],
-      ["Tested action", report.tested_action || "Unknown", true],
-      ["Explanation provider", providerDisplay, false],
-      ["Cleanup status", CLEANUP_LABELS[report.cleanup_status] || report.cleanup_status || "Unknown", false],
-    ];
-    metaPairs.forEach(function (pair) {
-      el.runMetadataGrid.appendChild(createMetadataItem(pair[0], pair[1], pair[2]));
-    });
-  }
-
-  function createMetadataItem(label, value, isMono) {
-    const wrap = document.createElement("div");
-    wrap.className = "metadata-item";
-
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-
-    const dd = document.createElement("dd");
-    if (isMono) {
-      dd.className = "mono";
-    }
-    dd.textContent = String(value);
-
-    wrap.appendChild(dt);
-    wrap.appendChild(dd);
-    return wrap;
-  }
-
-  function renderNosanaAudit(report) {
-    const audits = Array.isArray(report.nosana_audit) ? report.nosana_audit : [];
-    const nosanaService = report.service_status && report.service_status.nosana;
-
-    clearChildren(el.nosanaAuditBody);
-
-    if (audits.length === 0) {
-      el.nosanaBadge.textContent = nosanaService ? "Nosana: " + nosanaService : "No audit items";
-      const note = document.createElement("p");
-      note.className = "empty-note";
-      if (nosanaService === "unavailable" || nosanaService === "failed" || nosanaService === "disabled") {
-        note.textContent =
-          "Nosana evidence inference was " +
-          nosanaService +
-          " for this check. Deterministic evidence rules were still enforced so unsupported claims could not appear in the verdict.";
-      } else {
-        note.textContent = "No candidate claims were recorded in the Nosana Evidence Audit for this check.";
-      }
-      el.nosanaAuditBody.appendChild(note);
-      return;
-    }
-
-    const removedCount = audits.filter(function (a) {
-      return a.action === "removed" || a.support === "insufficient" || a.support === "contradicted";
-    }).length;
-
-    el.nosanaBadge.textContent =
-      audits.length +
-      (audits.length === 1 ? " claim audited" : " claims audited") +
-      (removedCount > 0 ? " \u00b7 " + removedCount + " unsupported" : "");
-
-    const list = document.createElement("div");
-    list.className = "audit-list";
-
-    audits.forEach(function (item) {
-      const card = document.createElement("article");
-      card.className = "audit-card";
-
-      const header = document.createElement("div");
-      header.className = "audit-card-header";
-
-      const titleGroup = document.createElement("div");
-      const tag = document.createElement("span");
-      tag.className = "audit-hypothesis-tag";
-      tag.textContent =
-        "Hypothesis under review (not an observed event)" +
-        (item.claim_id ? " \u00b7 " + item.claim_id : "");
-
-      const candidate = document.createElement("p");
-      candidate.className = "audit-candidate";
-      candidate.textContent = "\u201c" + (item.candidate || "Candidate claim") + "\u201d";
-
-      titleGroup.appendChild(tag);
-      titleGroup.appendChild(candidate);
-
-      const supportVal = item.support || "unknown";
-      const supportPill = document.createElement("span");
-      supportPill.className = "support-pill";
-      supportPill.setAttribute("data-support", supportVal);
-      supportPill.textContent = "Support: " + supportVal;
-
-      header.appendChild(titleGroup);
-      header.appendChild(supportPill);
-      card.appendChild(header);
-
-      const dl = document.createElement("dl");
-      dl.className = "audit-grid";
-
-      // Evidence IDs reviewed (clickable jump links)
-      const evField = document.createElement("div");
-      evField.className = "audit-field";
-      const evDt = document.createElement("dt");
-      evDt.textContent = "Evidence IDs reviewed";
-      const evDd = document.createElement("dd");
-      const evIds = Array.isArray(item.evidence_ids) ? item.evidence_ids : [];
-      if (evIds.length > 0) {
-        const pills = document.createElement("div");
-        pills.className = "id-pills";
-        evIds.forEach(function (id) {
-          pills.appendChild(createEvidenceJumpButton(id));
-        });
-        evDd.appendChild(pills);
-      } else {
-        evDd.textContent = "None cited";
-      }
-      evField.appendChild(evDt);
-      evField.appendChild(evDd);
-      dl.appendChild(evField);
-
-      // Missing proof
-      dl.appendChild(createAuditField("Missing proof", item.missing_evidence || "None reported", false));
-
-      // Backend decision
-      const decisionLabel = ACTION_LABELS[item.action] || item.action || "Not specified";
-      dl.appendChild(createAuditField("Backend decision", decisionLabel, false));
-
-      // Possible explanation
-      dl.appendChild(createAuditField("Possible explanation", item.possible_explanation || "None stated", false));
-
-      // Resulting wording
-      dl.appendChild(
-        createAuditField("Resulting wording in report", item.resulting_wording || "Not specified", true)
-      );
-
-      card.appendChild(dl);
-      list.appendChild(card);
-    });
-
-    el.nosanaAuditBody.appendChild(list);
-  }
-
-  function createAuditField(label, value, fullWidth) {
-    const div = document.createElement("div");
-    div.className = fullWidth ? "audit-field audit-field-full" : "audit-field";
-
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-
-    const dd = document.createElement("dd");
-    dd.textContent = String(value);
-
-    div.appendChild(dt);
-    div.appendChild(dd);
-    return div;
-  }
-
-  // =========================================================================
-  // 4. Alook Second Opinion (Preview & Explicit Send)
-  // =========================================================================
-  function initAlookSection(report) {
-    if (state.alook.previewTimerId !== null) {
-      window.clearTimeout(state.alook.previewTimerId);
-      state.alook.previewTimerId = null;
-    }
-
-    state.alook.selectedEvidenceIds = [];
-    state.alook.previewCard = null;
-    state.alook.previewRequest = null;
-    state.alook.available = false;
-    state.alook.sending = false;
-    state.alook.sentCardJson = null;
-    state.alook.lastOutcome = null;
-
-    el.alookQuestion.value = "";
-    updateAlookCounter();
-    el.alookPreviewError.hidden = true;
-    el.alookPreviewCard.hidden = true;
-    el.alookSendStatus.hidden = true;
-    el.alookCopyBtn.hidden = true;
-    el.alookSendBtn.disabled = true;
-    el.alookAvailabilityPill.textContent = "Optional";
-
-    // Build evidence ID chips from report.events
-    const events = Array.isArray(report.events) ? report.events : [];
-    clearChildren(el.alookEvidenceChips);
-
-    if (events.length > 0) {
-      events.forEach(function (ev) {
-        if (!ev.id) {
-          return;
-        }
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "evidence-toggle-chip";
-        chip.textContent = ev.id;
-        chip.setAttribute("data-ev-id", ev.id);
-        chip.setAttribute("aria-pressed", "false");
-        chip.addEventListener("click", function () {
-          toggleEvidenceSelection(ev.id, chip);
-        });
-        el.alookEvidenceChips.appendChild(chip);
-      });
-      el.alookEvidencePicker.hidden = false;
-    } else {
-      el.alookEvidencePicker.hidden = true;
-    }
-
-    requestAlookPreview();
-  }
-
-  function toggleEvidenceSelection(evId, chipEl) {
-    const idx = state.alook.selectedEvidenceIds.indexOf(evId);
-    if (idx >= 0) {
-      state.alook.selectedEvidenceIds.splice(idx, 1);
-      chipEl.setAttribute("aria-pressed", "false");
-    } else {
-      state.alook.selectedEvidenceIds.push(evId);
-      chipEl.setAttribute("aria-pressed", "true");
-    }
-    scheduleAlookPreview();
-  }
-
-  function scheduleAlookPreview() {
-    // Mark current preview stale immediately so user cannot send mismatched card
-    state.alook.previewCard = null;
-    state.alook.sentCardJson = null;
-    el.alookSendBtn.disabled = true;
-    el.alookPreviewStatus.textContent = "Updating preview\u2026";
-
-    if (state.alook.previewTimerId !== null) {
-      window.clearTimeout(state.alook.previewTimerId);
-    }
-    state.alook.previewTimerId = window.setTimeout(function () {
-      state.alook.previewTimerId = null;
-      requestAlookPreview();
-    }, PREVIEW_DEBOUNCE_MS);
-  }
-
-  function updateAlookSendButton() {
-    const hasValidPreview = Boolean(state.alook.previewCard);
-    const alreadySentSameCard =
-      hasValidPreview &&
-      state.alook.sentCardJson !== null &&
-      JSON.stringify(state.alook.previewCard) === state.alook.sentCardJson;
-
-    el.alookSendBtn.disabled =
-      !hasValidPreview ||
-      !state.alook.available ||
-      state.alook.previewLoading ||
-      state.alook.sending ||
-      alreadySentSameCard;
-  }
-
-  function setAlookStatusBanner(tone, title, body) {
-    clearChildren(el.alookSendStatus);
-    el.alookSendStatus.setAttribute("data-tone", tone);
-
-    const strong = document.createElement("span");
-    strong.className = "status-banner-title";
-    strong.textContent = title;
-
-    const text = document.createElement("span");
-    text.textContent = body;
-
-    el.alookSendStatus.appendChild(strong);
-    el.alookSendStatus.appendChild(text);
-    el.alookSendStatus.hidden = false;
-  }
-
-  async function requestAlookPreview() {
-    if (!state.currentReport || !state.currentReport.id) {
-      return;
-    }
-
-    state.alook.previewToken += 1;
-    const token = state.alook.previewToken;
-    state.alook.previewLoading = true;
-    state.alook.previewCard = null;
-    updateAlookSendButton();
-
-    el.alookPreviewStatus.textContent = "Syncing preview\u2026";
-    el.alookPreviewError.hidden = true;
-
-    const reqPayload = {
-      question: el.alookQuestion.value,
-      evidence_ids: state.alook.selectedEvidenceIds.slice(),
+}
+
+function reset() {
+  if (source) source.close();
+  if (fixSource) fixSource.close();
+  count = 0; gotVerdict = false; failed = ""; siteStatus(""); $("stopped").hidden = true; $("start-error").textContent = "";
+  belt($("stages"), STAGES); decoys(); $("events").replaceChildren(el("li", "empty", "Waiting for the first thing it does…"));
+  $("feed-count").textContent = "0 events";
+  $("work").classList.add("running");
+  setFrame(null); $("frame-empty").hidden = false;
+  $("frame-empty").textContent = "The live app appears here once it starts. Command-line tools are run for you instead.";
+  $("preview-label").textContent = "Waiting to start";
+  $("finish").hidden = true; $("result").hidden = true; $("cleanup").textContent = "";
+  $("fixbox").hidden = true; $("fix-live").hidden = true; $("fix-error").textContent = ""; $("fix").disabled = false;
+  belt($("fix-stages"), STAGE_NAMES_FIX); $("diffs").replaceChildren(); $("proof").hidden = true;
+}
+
+let gotVerdict = false, failed = "";
+let currentTarget = null;
+
+// Follow a check's live feed until it ends, whatever happens to the connection. A plain
+// EventSource gives up for good on an error page (a 502 while the site restarts) and can't tell a
+// dead connection from a quiet one, so this reopens it itself and asks only for what's missing.
+const feeds = new Set();
+function follow(url, id, { message, lost, link }) {
+  let es = null, last = -1, over = false, tries = 0, timer = null, quiet = null, heard = Date.now();
+  const alive = () => { heard = Date.now(); clearTimeout(quiet); quiet = setTimeout(open, 45000); };
+  const feed = {
+    close() { over = true; clearTimeout(timer); clearTimeout(quiet); if (es) es.close(); feeds.delete(feed); },
+    wake(force) { if (force || Date.now() - heard > 20000) open(); },
+    offline() { link(false); },
+  };
+  function open() {
+    if (over) return;
+    clearTimeout(timer); if (es) es.close();
+    es = new EventSource(`${url}${url.includes("?") ? "&" : "?"}after=${last}`);
+    alive();
+    es.onopen = () => { tries = 0; alive(); link(true); };
+    es.onmessage = (m) => {
+      alive();
+      let msg; try { msg = JSON.parse(m.data); } catch { return; }
+      if (typeof msg.seq === "number") { if (msg.seq <= last) return; last = msg.seq; }
+      message(msg);
     };
-
-    try {
-      const res = await fetchWithTimeout(
-        "/api/checks/" + encodeURIComponent(state.currentReport.id) + "/alook/preview",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(reqPayload),
-        },
-        8000
-      );
-      const data = await safeParseJson(res);
-
-      if (token !== state.alook.previewToken) {
-        return;
-      }
-
-      state.alook.previewLoading = false;
-
-      if (!res.ok) {
-        el.alookPreviewCard.hidden = true;
-        el.alookPreviewStatus.textContent = "Preview unavailable";
-        el.alookPreviewError.textContent = extractErrorDetail(
-          data,
-          res.status === 422
-            ? "Please rephrase your question without private paths, credentials, or personal details."
-            : "Could not build the redacted preview (HTTP " + res.status + ")."
-        );
-        el.alookPreviewError.hidden = false;
-        el.alookCopyBtn.hidden = true;
-        updateAlookSendButton();
-        return;
-      }
-
-      if (!data || !data.card || typeof data.card !== "object") {
-        el.alookPreviewCard.hidden = true;
-        el.alookPreviewStatus.textContent = "Preview error";
-        el.alookPreviewError.textContent = "Server returned an incomplete preview card.";
-        el.alookPreviewError.hidden = false;
-        updateAlookSendButton();
-        return;
-      }
-
-      state.alook.previewCard = data.card;
-      state.alook.previewRequest = reqPayload;
-      state.alook.available = Boolean(data.available);
-
-      renderPreviewCard(data.card);
-      el.alookPreviewStatus.textContent = "Up to date";
-
-      if (state.alook.available) {
-        el.alookAvailabilityPill.textContent = "Ready to share";
-        if (state.alook.lastOutcome !== "failed" && state.alook.lastOutcome !== "unavailable") {
-          el.alookCopyBtn.hidden = true;
-        }
-      } else {
-        el.alookAvailabilityPill.textContent = "Live send unavailable";
-        el.alookCopyBtn.hidden = false;
-        setAlookStatusBanner(
-          "unavailable",
-          "Live Alook handoff is unavailable",
-          "The Alook webhook is not enabled or configured on this server. You can copy the redacted review card below as a manual fallback."
-        );
-      }
-
-      updateAlookSendButton();
-    } catch (_err) {
-      if (token !== state.alook.previewToken) {
-        return;
-      }
-      state.alook.previewLoading = false;
-      el.alookPreviewCard.hidden = true;
-      el.alookPreviewStatus.textContent = "Connection error";
-      el.alookPreviewError.textContent = "Could not reach the server to build the redacted preview.";
-      el.alookPreviewError.hidden = false;
-      updateAlookSendButton();
-    }
+    es.onerror = async () => {
+      es.close(); clearTimeout(quiet);
+      if (over) return;
+      link(false);
+      // Only SafeRun's own "I don't know that check" is final. Anything else is worth another try.
+      const res = id ? await getJson(`/api/scans/${id}`) : null;
+      if (over) return;
+      if (res && res.status === 404 && res.body.detail) { feed.close(); link(true); lost(); return; }
+      clearTimeout(timer); timer = setTimeout(open, Math.min(1000 * 2 ** tries++, 15000));
+    };
   }
+  feeds.add(feed); open();
+  return feed;
+}
+window.addEventListener("online", () => { siteStatus(""); feeds.forEach((f) => f.wake(true)); });
+window.addEventListener("offline", () => { if (feeds.size) feeds.forEach((f) => f.offline()); else siteStatus(OFFLINE); });
+window.addEventListener("pageshow", (e) => { if (e.persisted) feeds.forEach((f) => f.wake(true)); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) feeds.forEach((f) => f.wake()); });
 
-  function renderPreviewCard(card) {
-    el.previewCheckId.textContent = card.check_id || "\u2014";
-    el.previewVerdict.textContent = card.verdict || "\u2014";
+// Shown at the top while the live feed is cut off.
+let connTimer = null;
+function connection(ok, recorded) {
+  clearTimeout(connTimer); connTimer = null;
+  if (ok) { siteStatus(""); return; }
+  const offline = navigator.onLine === false;
+  const say = () => siteStatus(recorded ? "Lost the connection. The recording carries on when it's back."
+    : offline ? "You're offline. The check keeps running in the sandbox, and this page catches up when your internet is back."
+      : "Lost the connection to SafeRun. Reconnecting… The check may still be running, and nothing is decided yet.");
+  if (offline) say(); else connTimer = setTimeout(say, 1500);   // a blip that heals at once isn't worth a warning
+}
 
-    const evIds = Array.isArray(card.evidence_ids) ? card.evidence_ids : [];
-    el.previewEvidenceIds.textContent = evIds.length > 0 ? evIds.join(", ") : "None";
+// A check that ended without a verdict: say why, never imply it was safe, and offer to run it again.
+function stopped(text) {
+  if (source) source.close();
+  connection(true);
+  $("finish").hidden = true; $("work").classList.remove("running");
+  setFrame(null); $("frame-empty").hidden = false;
+  $("frame-empty").textContent = "The check stopped, so the app is gone.";
+  $("preview-label").textContent = "Stopped";
+  if (!count) $("events").replaceChildren(el("li", "empty", "Nothing was seen before the check stopped."));
+  const running = $("stages").querySelector(".stage.running");
+  if (running) running.className = "stage failed";
+  $("stages").querySelector(".stage-note").textContent = "Stopped before a verdict.";
+  settleTray(true);
+  $("stopped-why").textContent = text.trim();
+  $("stopped-again").hidden = !currentTarget;
+  $("stopped").hidden = false;
+  show($("run-title"));
+}
+$("stopped-again").onclick = () => { $("target").value = currentTarget; start(); };
+$("stopped-other").onclick = () => goHome();
 
-    const gaps = Array.isArray(card.coverage_gaps) ? card.coverage_gaps : [];
-    el.previewCoverageGaps.textContent = gaps.length > 0 ? gaps.join(" \u2022 ") : "None listed";
+const showLost = () => stopped("SafeRun lost this check. That happens when the site restarts, or when the check is old.");
 
-    if (typeof card.question === "string" && card.question.trim()) {
-      el.previewQuestion.textContent = card.question;
-    } else {
-      el.previewQuestion.textContent = "No question added";
-    }
+function begin(id, url, target) {
+  const last = recall();
+  current = id; currentTarget = target || (id && last.id === id && last.target) || null;
+  reset();
+  if (cmpSource) cmpSource.close();
+  // Keep the check in the address, so refresh, back, forward and a reopened tab all find it again.
+  setAddress(url ? `?replay=${replaying.name}` : `?scan=${id}`);
+  $("run-title").textContent = currentTarget ? `Checking ${nameOf(currentTarget)}` : "Checking";
+  $("run-title").hidden = false; $("compare").hidden = true;
+  $("intro").hidden = true; $("stages").hidden = false; $("work").hidden = false;
+  $("replay-banner").hidden = !replaying;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
+  source = follow(url || `/api/scans/${id}/events`, id, { message: handle, lost: showLost, link: (ok) => connection(ok, !!url) });
+  window.scrollTo(0, 0);
+}
 
-    el.alookPreviewCard.hidden = false;
+// ---- The address bar: /?scan=, /?compare= and /?replay= each reopen what they name
+function setAddress(query) {
+  const now = new URLSearchParams(location.search), next = new URLSearchParams(query);
+  for (const key of ["scan", "compare", "replay"]) if (next.get(key) && next.get(key) === now.get(key)) return;
+  history.pushState(null, "", query || location.pathname);
+}
+
+function showHome() {
+  if (source) source.close();
+  if (cmpSource) cmpSource.close();
+  if (fixSource) fixSource.close();
+  current = null; replaying = null; pendingFix = null;
+  reset(); connection(true);
+  $("work").classList.remove("running");
+  for (const id of ["replay-banner", "run-title", "stages", "work", "compare", "stopped"]) $(id).hidden = true;
+  $("intro").hidden = false;
+  resume();
+}
+
+function goHome() {
+  if (location.search) history.pushState(null, "", location.pathname);
+  showHome(); window.scrollTo(0, 0);
+}
+
+// On the first page, offer the way back to the last check.
+async function resume() {
+  const last = recall();
+  $("resume").hidden = true;
+  if (!last.id) return;
+  const res = await getJson(`/api/scans/${last.id}`);
+  if (!res || $("intro").hidden) return;
+  if (!res.ok) { if (res.status === 404) remember({}); return; }
+  const open = el("button", null, res.body.done ? "See the result" : "Go back to it"); open.type = "button";
+  open.onclick = () => { history.pushState(null, "", last.mode === "compare" ? `?compare=${last.id}` : `?scan=${last.id}`); route(); };
+  $("resume").replaceChildren(`Your last ${last.mode === "compare" ? "comparison" : "check"}, ${nameOf(last.target)}, ${res.body.done ? "has finished." : "is still running."}`, open);
+  $("resume").hidden = false;
+}
+
+let pendingFix = null, routing = 0;
+async function route() {
+  const turn = ++routing, query = new URLSearchParams(location.search);
+  const scan = query.get("scan"), cmp = query.get("compare"), replay = query.get("replay"), id = scan || cmp;
+  if (!id && !replay) return showHome();
+  if (replay) {
+    showHome();
+    const list = await replaysReady;
+    if (turn !== routing) return;
+    const found = list.find((r) => r.name === replay && r.mode !== "fix");
+    if (found) return playReplay(found);
+    history.replaceState(null, "", location.pathname);
+    $("start-error").textContent = "That recording isn't here any more. Pick one from the list below, or run a check.";
+    return;
   }
-
-  async function sendToAlook() {
-    if (
-      !state.currentReport ||
-      !state.currentReport.id ||
-      !state.alook.previewCard ||
-      !state.alook.previewRequest ||
-      !state.alook.available ||
-      state.alook.sending
-    ) {
-      return;
+  if (!/^[0-9a-f]{12}$/.test(id)) {
+    history.replaceState(null, "", location.pathname);
+    showHome();
+    $("start-error").textContent = "That link doesn't point to a SafeRun check. It may have been cut off when it was copied. Start a new check here.";
+    return;
+  }
+  replaying = null;
+  const last = recall();
+  if (scan) {
+    pendingFix = /^[0-9a-f]{12}$/.test(query.get("fix") || "") ? query.get("fix") : null;
+    begin(id);
+    const known = await getJson(`/api/scans/${id}`);
+    if (turn !== routing || current !== id || !known || !known.ok) return;
+    if (known.body.mode === "compare") { history.replaceState(null, "", `?compare=${id}`); return route(); }
+    if (known.body.mode === "fix" && known.body.parent) { history.replaceState(null, "", `?scan=${known.body.parent}&fix=${id}`); return route(); }
+    if (known.body.target && !currentTarget) {
+      currentTarget = known.body.target;
+      if (!gotVerdict) $("run-title").textContent = `Checking ${nameOf(currentTarget)}`;
+      $("stopped-again").hidden = false;
     }
+    return;
+  }
+  // A comparison needs its versions before it can be drawn, so wait until the site answers.
+  showHome(); $("intro").hidden = true;
+  let known;
+  for (;;) {
+    siteStatus("Opening your comparison…");
+    known = await getJson(`/api/scans/${id}`);
+    if (turn !== routing) return;
+    if (known && (known.ok || (known.status === 404 && known.body.detail))) break;
+    siteStatus(navigator.onLine === false ? OFFLINE : WAKING);
+    await wait(3000);
+    if (turn !== routing) return;
+  }
+  siteStatus("");
+  const mine = last.id === id ? last : null;
+  if (known.ok) {
+    beginCompare(id, { target: known.body.target || (mine && mine.target) || "", old: known.body.versions[0], new: known.body.versions[1] });
+  } else {
+    $("compare").hidden = false; $("cmp-title").textContent = "Compare two versions";
+    cmpBody = mine ? { target: mine.target, old: mine.old, new: mine.new } : null;
+    document.querySelector(".cmp-grid").hidden = true;
+    cmpStopped(LOST_CMP);
+  }
+}
+window.addEventListener("popstate", route);
 
-    const cardSnapshot = state.alook.previewCard;
-    const reqSnapshot = state.alook.previewRequest;
+function handle(msg) {
+  if (msg.type === "stage") return stage(msg);
+  if (msg.type === "event") return addEvent(msg.event);
+  if (msg.type === "preview") return preview(msg);
+  if (msg.type === "promise") return;
+  if (msg.type === "visits") {
+    $("frame-empty").textContent = "SafeRun clicked through the app like a first-time visitor: " +
+      msg.visits.map((v) => `${v.path} (${v.status || "no answer"})`).join(", ") + ".";
+    $("preview-label").textContent = "Tested automatically";
+    return;
+  }
+  if (msg.type === "verdict") {
+    try { verdict(msg.report); gotVerdict = true; } catch (err) {
+      console.error(err); $("result").hidden = true;
+      failed = "The check finished, but this page couldn't show the result. Reload the page to see it.";
+    }
+    // After a refresh the result can arrive before we know whether this server can offer a fix.
+    if (gotVerdict && !config) { const id = current; configReady.then(() => { if (current === id && gotVerdict) verdict(msg.report); }); }
+    if (gotVerdict && pendingFix) { const id = pendingFix; pendingFix = null; followFix(id); }
+    return;
+  }
+  if (msg.type === "cleanup") { $("cleanup").textContent = cleaned(msg.status, "Sandbox"); return; }
+  if (msg.type === "error") { failed = msg.message; return; }
+  if (msg.type === "end") {
+    source.close(); connection(true); $("work").classList.remove("running"); $("finish").hidden = true;
+    if (!gotVerdict) stopped(failed || "The check ended without a verdict. That's a problem on SafeRun's side, not something you did.");
+  }
+}
 
-    state.alook.sending = true;
-    updateAlookSendButton();
-    el.alookCopyBtn.hidden = true;
-    setAlookStatusBanner("info", "Sending to Alook\u2026", "Posting the confirmed redacted card to the SafeRun Alook webhook.");
+const cleaned = (status, what) => status === "deleted" ? `${what} deleted`
+  : `${what} couldn't be deleted straight away. It deletes itself within 30 minutes.`;
 
-    try {
-      const res = await fetchWithTimeout(
-        "/api/checks/" + encodeURIComponent(state.currentReport.id) + "/alook/send",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            question: reqSnapshot.question,
-            evidence_ids: reqSnapshot.evidence_ids,
-            confirmed: true,
-            card: cardSnapshot,
-          }),
-        },
-        SEND_FETCH_TIMEOUT_MS
-      );
-      const data = await safeParseJson(res);
-      state.alook.sending = false;
+// Progress belt: every step is shown from the start and fills in as it happens.
+function belt(host, names) {
+  const list = el("ol", "belt");
+  for (const [key, name] of Object.entries(names)) {
+    const li = el("li", "stage"); li.dataset.stage = key; li.append(el("span", null, name));
+    list.append(li);
+  }
+  host.replaceChildren(list, el("p", "stage-note"));
+}
 
-      if (res.status === 409) {
-        state.alook.lastOutcome = "stale";
-        setAlookStatusBanner(
-          "info",
-          "Preview refreshed",
-          extractErrorDetail(data, "The redacted preview changed before sending. Review the updated preview below and click send again.")
-        );
-        requestAlookPreview();
-        return;
-      }
+const STATE_WORDS = { running: "in progress", done: "done", failed: "failed" };
+function step(host, { stage: name, state, note }) {
+  let li = host.querySelector(`.stage[data-stage="${name}"]`);
+  if (!li) { li = el("li", "stage"); li.dataset.stage = name; li.append(el("span", null, STAGES[name] || name)); host.querySelector(".belt").append(li); }
+  // Some runs skip a step (local demos have no cloud sandbox), so drop earlier steps that never started.
+  for (let prev = li.previousElementSibling; prev;) {
+    const before = prev.previousElementSibling;
+    if (prev.className === "stage") prev.remove();
+    prev = before;
+  }
+  li.className = `stage ${state}`;
+  li.title = `${li.textContent}: ${STATE_WORDS[state] || state}`;
+  li.setAttribute("aria-label", li.title);
+  if (name === "verdict" && state === "done") note = "Finished";
+  if (note) host.querySelector(".stage-note").textContent = note;
+}
 
-      if (!res.ok) {
-        if (res.status === 422 || res.status === 404) {
-          state.alook.lastOutcome = "invalid";
-          setAlookStatusBanner(
-            "failed",
-            "Could not send card",
-            extractErrorDetail(data, "The server rejected the request (HTTP " + res.status + ").")
-          );
-          updateAlookSendButton();
+function stage(msg) {
+  step($("stages"), msg);
+  if (msg.stage === "lockdown" && msg.state === "done") plant();
+  if (msg.stage === "verdict" || /^Clicking/.test(msg.note || "")) $("finish").hidden = true;   // wrapping up
+}
+
+// Tray of fake secrets: each one shows whether the code opened it or tried to send it.
+const KEY_ICON = "M10 0a10 10 0 1 0 9.2 14H28v5h5v-5h2v4h5V7H19.2A10 10 0 0 0 10 0M9 6.500a3.500 3.500 0 1 1 0 7a3.500 3.500 0 1 1 0-7";
+function decoys() {
+  const list = $("decoys"); list.replaceChildren(); list.classList.add("unplanted");
+  for (const [key, name, path] of DECOYS) list.append(decoy(key, name, path, "Not planted yet"));
+  $("tray-count").textContent = "";
+}
+
+function decoy(key, name, path, state) {
+  const li = el("li"); li.dataset.key = key; li.title = path;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 40 20"); svg.setAttribute("aria-hidden", "true");
+  const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  shape.setAttribute("d", KEY_ICON); shape.setAttribute("fill-rule", "evenodd");
+  svg.append(shape); li.append(svg, name, el("small", null, state));
+  return li;
+}
+
+function plant() {
+  const list = $("decoys");
+  if (!list.classList.contains("unplanted")) return;
+  list.classList.remove("unplanted");
+  for (const li of list.children) li.querySelector("small").textContent = "Untouched";
+  tally();
+}
+
+function touch(key, state) {
+  plant();
+  const li = $("decoys").querySelector(`[data-key="${key}"]`);
+  if (!li || li.className === "sent") return;
+  li.className = state;
+  li.querySelector("small").textContent = state === "sent" ? "Tried to send it" : "Opened";
+  tally();
+}
+
+// The check is over without a full look: don't leave "Untouched" reading like an all-clear.
+function settleTray(unfinished) {
+  if (!unfinished) return;
+  const never = $("decoys").classList.contains("unplanted");
+  for (const li of $("decoys").children) if (!li.className) li.querySelector("small").textContent = never ? "Never planted" : "Not touched so far";
+  if (never) $("tray-count").textContent = "The check stopped before they were planted";
+  else if (!$("decoys").querySelector(".sent, .opened")) $("tray-count").textContent = "None touched before the check stopped, which doesn't mean it's safe";
+}
+
+function tally() {
+  const all = $("decoys").children.length, sent = $("decoys").querySelectorAll(".sent").length;
+  const hit = $("decoys").querySelectorAll(".sent, .opened").length;
+  $("tray-count").textContent = hit ? `It opened ${hit} of ${all}${sent ? ` and tried to send ${sent}` : ""}` : `${all} planted, none touched`;
+}
+
+function addEvent(ev) {
+  const list = $("events");
+  if (!count) list.replaceChildren();
+  count += 1;
+  $("feed-count").textContent = `${count} event${count === 1 ? "" : "s"}`;
+  if (ev.bait) touch(ev.bait, "opened");
+  for (const key of ev.leaks || []) touch(key, "sent");
+  const cls = ev.leaks && ev.leaks.length ? "leak" : ev.bait ? "bait" : ["connect", "send", "dns"].includes(ev.kind) ? "net" : "";
+  const li = el("li", cls); li.id = `ev-${ev.id}`;
+  li.append(el("span", "id", ev.id));
+  const body = el("span", "says", plain(ev.says) || `${ev.kind} ${ev.target}`);
+  body.append(el("span", "meta", [ev.phase && `during ${ev.phase}`, ev.program && `by ${ev.program.split("/").pop()}`].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase())));
+  li.append(body);
+  list.prepend(li);
+}
+
+function preview({ url }) {
+  if (replaying) {
+    $("frame-empty").textContent = "In the recorded run the live app opened here, and the tester clicked Forecast. The sandbox is gone now, so the app can't be shown.";
+    $("preview-label").textContent = "Recorded run";
+    return;
+  }
+  const frame = setFrame(url), label = $("preview-label");
+  $("frame-empty").hidden = true;
+  const link = (text) => { const a = el("a", null, text); a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; };
+  const reload = el("button", null, "Reload it"); reload.type = "button"; reload.onclick = () => preview({ url });
+  const tell = (text) => {
+    label.replaceChildren(`${text} `);
+    // Some browsers block a preview inside a page; it still works in its own tab.
+    if (/^https?:\/\//.test(url)) label.append(reload, " or ", link("open it in a new tab"));
+  };
+  // Judged from the address, not the config: after a refresh the preview can replay before the config loads.
+  const local = /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url);
+  tell(`Live in the sandbox for up to 5 minutes.${local ? "" : " If Daytona shows a warning page, press Continue there."} Blank or showing an error?`);
+  slowFrame = setTimeout(() => { if (!frame.hidden) tell("The app hasn't appeared yet. The check is still watching it. If it stays blank, press \"I'm done\" for the verdict. You can also:"); }, 20000);
+  frame.onload = () => clearTimeout(slowFrame);
+  $("finish").hidden = false;
+}
+let slowFrame = null;
+
+// A new frame each time: changing the address of an old one adds a step to the browser's history,
+// which breaks the back and forward buttons.
+function setFrame(url) {
+  clearTimeout(slowFrame);
+  const old = $("frame"), frame = old.cloneNode(false);
+  frame.removeAttribute("src"); frame.hidden = !url;
+  if (url) frame.src = url;
+  old.replaceWith(frame);
+  return frame;
+}
+
+const LOOKED = ["malicious", "suspicious", "safe"];
+function verdict(r) {
+  $("finish").hidden = true;
+  $("work").classList.remove("running");
+  const name = r.target && r.target.name;
+  if (name) $("run-title").textContent = `Checked ${name}${r.target.version ? " " + r.target.version : ""}`;
+  $("stages").querySelector(".stage-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
+  setFrame(null); $("frame-empty").hidden = false;
+  $("frame-empty").textContent = replaying ? "End of the recorded run." : "The sandbox is being deleted. The app is gone.";
+  $("preview-label").textContent = "Stopped";
+  const v = $("verdict"); v.className = `slab ${r.status}`;
+  $("badge").textContent = LABEL[r.status] || "Incomplete";
+  const x = r.explanation || {};
+  $("headline").textContent = x.headline || "";
+  $("summary").textContent = x.summary || "";
+  $("next").textContent = x.next_step || "";
+  nextSteps(r);
+  $("ai-note").textContent = r.ai && r.ai.explanation ? "Explained by AI from the evidence. The verdict itself comes from fixed rules."
+    : "Verdict from fixed rules. AI explanation unavailable, so a standard wording is shown.";
+  const tbody = $("promise").querySelector("tbody"); tbody.replaceChildren();
+  for (const row of r.promise_table || []) {
+    const tr = el("tr");
+    for (const [label, text] of [["Area", row.aspect], ["Promised", row.promised], ["We saw", row.observed]]) {
+      const cell = el("td"); cell.dataset.label = label; cell.append(el("span", null, text)); tr.append(cell);
+    }
+    const td = el("td"); td.dataset.label = "Match"; td.append(row.match && !LOOKED.includes(r.status) ? el("span", "pill unknown", "Not known") : el("span", `pill ${row.match ? "yes" : "no"}`, row.match ? "✓ Yes" : "✕ No")); tr.append(td);
+    tbody.append(tr);
+  }
+  $("claims").textContent = r.promise && r.promise.summary ? `Its description, summarised: ${r.promise.summary}` : "";
+  const list = $("findings"); list.replaceChildren();
+  if (!(r.findings || []).length) list.append(el("li", "dim", r.status === "safe" ? "Nothing worth flagging." : "SafeRun didn't see enough to judge it."));
+  for (const f of r.findings || []) {
+    const li = el("li"); li.append(el("span", `sev ${f.severity}`, f.severity));
+    const text = el("span", null, f.title + " ");
+    for (const id of f.evidence || []) {
+      const b = el("button", "ev-link", id); b.type = "button";
+      b.onclick = () => jump(id); text.append(b);
+    }
+    li.append(text); list.append(li);
+  }
+  // AI read of text that tells an AI assistant what to do (SKILL.md, CLAUDE.md…). Shown beside
+  // the verdict; it never changes it.
+  const ins = r.instructions;
+  if (ins) {
+    for (const c of ins.concerns || []) {
+      const li = el("li"); li.append(el("span", "sev suspicious", "AI text"));
+      li.append(el("span", null, `${c.file}: “${c.quote}” ${c.why || ""}`)); list.append(li);
+    }
+    if (!(ins.concerns || []).length) list.append(el("li", "dim", ins.reviewed
+      ? `Read ${ins.files} file${ins.files === 1 ? "" : "s"} of instructions for AI assistants: nothing tries to steer an assistant.`
+      : `Couldn't fully read ${ins.files} file${ins.files === 1 ? "" : "s"} of instructions for AI assistants, so they weren't checked.`));
+  }
+  for (const b of r.bait || []) if (!$("decoys").querySelector(`[data-key="${b.key}"]`)) $("decoys").append(decoy(b.key, upper(b.label), b.path, "Untouched"));
+  if ((r.bait || []).length) { plant(); tally(); }
+  settleTray(!LOOKED.includes(r.status));
+  for (const n of r.notes || []) list.append(el("li", "dim", n));
+  const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
+  $("fixbox").hidden = !(["malicious", "suspicious"].includes(r.status) && ((config && config.ai && !replaying) || fixReplay));
+  $("result").hidden = false;
+  show($("result"));
+}
+
+function jump(id) {
+  const li = document.getElementById(`ev-${id}`);
+  if (!li) return;
+  document.querySelectorAll(".events li.cited").forEach((n) => n.classList.remove("cited"));
+  li.classList.add("cited");
+  show(li, "center");
+}
+
+$("start").addEventListener("submit", start);
+$("finish").onclick = async () => {
+  if ($("finish").disabled) return;
+  const id = current;
+  $("finish").disabled = true;
+  const res = await fetch(`/api/scans/${id}/finish`, { method: "POST" }).catch(() => null);
+  $("finish").disabled = false;
+  if (current !== id || gotVerdict || !$("stopped").hidden) return;   // it ended, or they left, meanwhile
+  const note = $("stages").querySelector(".stage-note");
+  if (res && res.status === 404 && await res.json().then((b) => b.detail, () => null)) return showLost();
+  if (!res || !res.ok) {
+    note.textContent = "Couldn't reach SafeRun to stop the check. Check your internet connection and press it again. " +
+      "If you can't, the check finishes by itself within 5 minutes.";
+    return;
+  }
+  $("finish").hidden = true;
+  note.textContent = "Wrapping up: clicking through it once more, then writing the verdict…";
+};
+$("again").onclick = () => goHome();
+
+// ---- Feature B: fix and prove
+$("fix").onclick = async () => {
+  $("fix").disabled = true; $("fix-error").textContent = "";
+  belt($("fix-stages"), STAGE_NAMES_FIX); $("diffs").replaceChildren(); $("proof").hidden = true;
+  const fixReplay = replaying && replays.find((x) => x.mode === "fix" && x.parent === replaying.name);
+  if (fixReplay) {
+    $("fix-live").hidden = false;
+    if (fixSource) fixSource.close();
+    fixProved = false;
+    fixSource = follow(`/api/replays/${fixReplay.name}/events`, null, { message: fixHandle, lost() {}, link: (ok) => connection(ok, true) });
+    return;
+  }
+  let body; const parent = current;
+  try { body = await ask(`/api/scans/${parent}/fix`, {}, (text) => { $("fix-error").textContent = text; }); }
+  catch (err) {
+    if (current !== parent) return;
+    $("fix").disabled = false;
+    if (err.status === 404) fixLost(); else $("fix-error").textContent = err.message;
+    return;
+  }
+  if (current !== parent) return;
+  history.replaceState(null, "", `?scan=${parent}&fix=${body.id}`);
+  followFix(body.id);
+};
+
+// A restart loses the check the fix belongs to as well, so it has to run again first.
+function fixLost() {
+  const again = el("button", "ghost", "Run the check again"); again.type = "button"; again.hidden = !currentTarget;
+  again.onclick = () => { $("target").value = currentTarget; start(); };
+  $("fix-error").replaceChildren(el("span", null, "SafeRun restarted and lost this check, so the fix wasn't proven. Treat the original code as unsafe. Run the check again, then press Fix and re-run. "), again);
+}
+
+function followFix(id) {
+  $("fix").disabled = true; $("fix-error").textContent = ""; fixProved = false; fixId = id;
+  $("fix-live").hidden = false;
+  if (fixSource) fixSource.close();
+  fixSource = follow(`/api/scans/${id}/events`, id, { message: fixHandle, link: (ok) => connection(ok), lost() {
+    $("fix").disabled = false; $("fix-live").hidden = true; fixLost();
+  } });
+}
+
+function fixHandle(msg) {
+  if (msg.type === "stage") {
+    step($("fix-stages"), msg);
+  } else if (msg.type === "patch") {
+    for (const e of msg.edits) $("diffs").append(diffView(e));
+  } else if (msg.type === "verdict") {
+    fixProved = true;
+    proof(msg.report);
+  } else if (msg.type === "cleanup") {
+    $("cleanup").textContent = cleaned(msg.status, "Fix sandbox");
+  } else if (msg.type === "error") {
+    $("fix-error").textContent = msg.message;
+  } else if (msg.type === "end") {
+    fixSource.close();
+    $("fix").disabled = false;
+    if (!fixProved && !$("fix-error").textContent)
+      $("fix-error").textContent = "The fix stopped before it could be proven, so treat the original code as unsafe. Press the button to try again.";
+  }
+}
+
+function diffView(edit) {
+  const box = el("div", "diff");
+  const head = el("div", "diff-head");
+  head.append(el("span", "path", edit.path), el("span", "why", edit.why || ""));
+  const pre = el("pre");
+  for (const line of (edit.diff || "").split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    const cls = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "hunk" : "";
+    pre.append(el("span", cls, line + "\n"));
+  }
+  box.append(head, pre);
+  return box;
+}
+
+function proof(r) {
+  const fix = r.fix || {};
+  $("proof").hidden = false;
+  $("fix-stages").querySelector(".stage-note").textContent = `Finished in ${Math.round(r.seconds || 0)} seconds.`;
+  const b = $("proof-before"), a = $("proof-after");
+  b.className = `badge ${fix.before || ""}`; b.textContent = LABEL[fix.before] || "Unknown";
+  a.className = `badge ${r.status}`; a.textContent = LABEL[r.status] || r.status;
+  $("proof-headline").textContent = !fix.applied ? "No fix was applied"
+    : fix.proved ? "Fixed and proved: nothing leaked on the re-run" : "The fix didn't fully work";
+  const list = $("proof-list"); list.replaceChildren();
+  for (const t of fix.fixed || []) list.append(el("li", "ok", `No longer happens: ${t}`));
+  for (const t of fix.remaining || []) list.append(el("li", "bad", `Still happens: ${t}`));
+  for (const t of fix.new || []) list.append(el("li", "bad", `New on the re-run: ${t}`));
+  if (fix.app_works) list.append(el("li", fix.app_works.ok === fix.app_works.total ? "ok" : "bad",
+    `The app still works: ${fix.app_works.ok} of ${fix.app_works.total} pages loaded`));
+  $("proof-note").textContent = "Re-run in a new sandbox with new fake secrets. " +
+    (fix.ai ? "Patch written by AI; the before and after verdicts come from fixed rules." : "Patch from the offline test helper, not the AI.");
+  proofNext(r);
+  // The result and its next step, not the code changes, are what the person needs to see first.
+  if (!$("fix-live").hidden) show($("proof"));
+}
+
+// ---- Feature C: release watch
+let cmpBody = null;
+const LOST_CMP = "SafeRun lost this comparison. That happens when the site restarts, or when the comparison is old.";
+async function startCompare(e) {
+  if (e) e.preventDefault();
+  if (starting) return;
+  const again = $("intro").hidden;
+  const say = (text) => { if (!again) $("cmp-error").textContent = text; else if ($("cmp-stopped").hidden) siteStatus(text); else $("cmp-stopped-why").textContent = text; };
+  const body = { target: $("cmp-target").value.trim(), old: $("cmp-old").value.trim(), new: $("cmp-new").value.trim() };
+  say(again ? "Starting it again…" : "");
+  if (!body.target || !body.old || !body.new) { say("Fill in the package or repo and both versions."); return; }
+  starting = true; $("cmp-go").disabled = $("cmp-stopped-again").disabled = true;
+  const from = location.href;
+  try {
+    const out = await ask("/api/compare", body, say);
+    replaying = null;
+    remember({ id: out.id, mode: "compare", ...body });
+    if (location.href !== from) return resume();
+    beginCompare(out.id, body);
+  } catch (err) { if (location.href === from) say(err.message); } finally {
+    starting = false; $("cmp-go").disabled = $("cmp-stopped-again").disabled = false;
+  }
+}
+
+function cmpStopped(why) {
+  if (cmpSource) cmpSource.close();
+  connection(true);
+  for (const side of ["old", "new"]) {
+    const running = $(`cmp-${side}-stages`).querySelector(".stage.running");
+    if (running) running.className = "stage failed";
+    const note = $(`cmp-${side}-stages`).querySelector(".stage-note");
+    if (note) note.textContent = "Stopped";
+    if ($(`cmp-${side}-count`).textContent === "Waiting…") $(`cmp-${side}-count`).textContent = "Not checked";
+  }
+  $("cmp-stopped-why").textContent = why;
+  $("cmp-stopped-again").hidden = !cmpBody || !cmpBody.target;
+  $("cmp-stopped").hidden = false;
+}
+$("cmp-stopped-again").onclick = () => {
+  $("cmp-target").value = cmpBody.target; $("cmp-old").value = cmpBody.old; $("cmp-new").value = cmpBody.new; startCompare();
+};
+
+function beginCompare(id, body, url) {
+  if (source) source.close();
+  cmpBody = body; siteStatus("");
+  setAddress(url ? `?replay=${replaying.name}` : `?compare=${id}`);
+  document.querySelector(".cmp-grid").hidden = false; $("cmp-stopped").hidden = true; $("cmp-error").textContent = "";
+  $("intro").hidden = true; $("compare").hidden = false; $("cmp-result").hidden = true;
+  $("replay-banner").hidden = !replaying;
+  if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandboxes" : "local stand-in sandboxes"}). Nothing is running now.`;
+  $("cmp-title").textContent = `What changed between ${body.old} and ${body.new}?`;
+  for (const side of ["old", "new"]) {
+    $(`cmp-${side}-h`).textContent = `${nameOf(body.target)} ${body[side]}`;
+    belt($(`cmp-${side}-stages`), STAGES); $(`cmp-${side}-count`).textContent = "Waiting…";
+  }
+  cmpFailed = "";
+  const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
+  if (cmpSource) cmpSource.close();
+  cmpSource = follow(url || `/api/scans/${id}/events`, id, { lost: () => cmpStopped(LOST_CMP), link: (ok) => connection(ok, !!url), message(msg) {
+    const side = msg.version ? sideOf(msg.version) : null;
+    if (msg.type === "stage" && side) {
+      step($(`cmp-${side}-stages`), msg);
+    } else if (msg.type === "event" && side) {
+      counts[side] = (counts[side] || 0) + 1;
+      $(`cmp-${side}-count`).textContent = `${counts[side]} ${counts[side] === 1 ? "event" : "events"}. Latest: ${plain(msg.event.says)}`;
+    } else if (msg.type === "compare") {
+      showDiff(msg.diff);
+    } else if (msg.type === "error") {
+      cmpFailed = msg.message;
+    } else if (msg.type === "end") {
+      cmpSource.close();
+      if ($("cmp-result").hidden) cmpStopped(cmpFailed || "The comparison ended without a result. That's a problem on SafeRun's side, not something you did.");
+    }
+  } });
+  window.scrollTo(0, 0);
+}
+
+function showDiff(d) {
+  $("cmp-result").hidden = false;
+  $("cmp-slab").className = `slab ${d.verdict === "riskier" ? "malicious" : d.verdict === "safer" ? "safe" : ""}`;
+  $("cmp-old-l").textContent = `Version ${d.old}`; $("cmp-new-l").textContent = `Version ${d.new}`;
+  for (const [id, st] of [["cmp-old-b", d.old_status], ["cmp-new-b", d.new_status]]) {
+    $(id).className = `badge ${st}`; $(id).textContent = LABEL[st] || st;
+  }
+  const unchecked = d.old_status === "incomplete" ? d.old : d.new;
+  $("cmp-headline").textContent = d.verdict === "riskier" ? `Don't update: ${d.new} does risky things ${d.old} didn't`
+    : d.verdict === "incomplete" ? `Couldn't compare: version ${unchecked} couldn't be checked fully, so this isn't an all-clear`
+    : d.verdict === "safer" ? `${d.new} dropped risky behaviour` : "No new risky behaviour in the update";
+  const add = $("cmp-added"); add.replaceChildren();
+  for (const x of d.added) { const li = el("li", x.level === "info" ? "" : "bad"); li.append(el("span", `lvl ${x.level}`, x.level === "info" ? "new" : x.level), el("span", null, `New in ${d.new}: ${x.text}`)); add.append(li); }
+  const rem = $("cmp-removed"); rem.replaceChildren();
+  for (const x of d.removed) rem.append(el("li", "ok", `Gone in ${d.new}: ${x.text}`));
+  $("cmp-same").textContent = `${d.same} ${d.same === 1 ? "behaviour is" : "behaviours are"} the same in both. Each version ran in its own fresh sandbox with the same fake secrets and the same clicks.`;
+  compareNext(d);
+  show($("cmp-result"));
+}
+
+$("cmp-form").addEventListener("submit", startCompare);
+$("cmp-again").onclick = () => goHome();
+
+// ---- Replay mode: recorded real runs, clearly labelled
+let gotReplays; const replaysReady = new Promise((done) => { gotReplays = done; });
+async function loadReplays() {
+  const res = await getJson("/api/replays");
+  replays = res && res.ok ? res.body.replays : [];
+  const list = $("replay-list"); list.replaceChildren();
+  for (const r of replays) {
+    if (r.mode === "fix") continue;  // played from inside its scan's result
+    const b = el("button", "replay", r.mode === "compare" ? `${r.target}, ${r.versions.join(" and ")} compared` : r.target);
+    b.append(el("span", null, `${r.mode === "compare" ? "Release watch" : "Test drive"}, recorded ${day(r.recorded)} ${r.runner === "live" ? "on Daytona" : "on a local stand-in"}`));
+    b.type = "button";
+    b.onclick = () => playReplay(r);
+    list.append(b);
+  }
+  $("replays").hidden = !list.children.length;
+  gotReplays(replays);
+}
+
+function playReplay(r) {
+  replaying = r;
+  const url = `/api/replays/${r.name}/events?speed=2`;
+  if (r.mode === "compare") {
+    beginCompare(null, { target: r.target, old: r.versions[0], new: r.versions[1] }, url);
+  } else {
+    begin(null, url, r.target);
+  }
+}
+
+// ---- The scanner on the first page: the beam follows the mouse, a drag or the arrow keys
+const sweepTo = (percent) => {
+  $("scene").classList.add("held");
+  $("scene").style.setProperty("--x", `${percent}%`);
+};
+$("sweep").addEventListener("input", () => sweepTo($("sweep").value));
+$("sweep").addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse") return;
+  const box = $("scene").getBoundingClientRect();
+  $("sweep").value = Math.min(100, Math.max(0, ((e.clientX - box.left) / box.width) * 100));
+  sweepTo($("sweep").value);
+});
+
+// ---- What next: every result ends with a plain next step and the buttons to take it.
+function action(label, onclick, cls) {
+  const b = el("button", cls || "ghost", label); b.type = "button";
+  b.onclick = async () => { b.disabled = true; try { await onclick(); } finally { b.disabled = false; } };   // one press, one action
+  return b;
+}
+function checkAnother() { $("again").click(); }
+
+const NEXT = {
+  malicious: "Don't install or run this. If you already did, change the passwords and keys on that computer. You can let SafeRun try to fix it and prove the fix, or check something else.",
+  suspicious: "Read the findings before you use it. If you can't tell why it does these things, don't install it. You can let SafeRun try to fix it and prove the fix.",
+  safe: "Nothing bad showed up in this run, so it's reasonable to try it. Still get it from the official source, and check again when you update it.",
+  incomplete: "SafeRun couldn't finish this check, so it is not an all-clear. The notes under Findings say why. Run it again, or check another link.",
+};
+function nextSteps(r) {
+  const box = $("next-actions"); box.replaceChildren();
+  if (!$("next").textContent || r.status === "incomplete") $("next").textContent = NEXT[r.status] || "";
+  if (replaying) { box.append(action("Check something else", checkAnother)); return; }
+  if (["malicious", "suspicious"].includes(r.status) && config && config.ai)
+    box.append(action("Fix it and prove it", () => { $("fixbox").scrollIntoView({ behavior: "smooth" }); $("fix").focus(); }));
+  if (r.status === "incomplete" && currentTarget)
+    box.append(action("Run it again", () => { $("target").value = currentTarget; start(); }));
+  box.append(action("Check something else", checkAnother));
+}
+
+function proofNext(r) {
+  const fix = r.fix || {};
+  const box = $("proof-next"); box.replaceChildren(); box.className = "next-block";
+  const removed = fix.fixed || [];
+  if (fix.applied && fix.proved) {
+    box.append(el("h4", null, "What next: use the fixed version"));
+    box.append(el("p", null, (removed.length ? `The fix removed ${removed.length === 1 ? "the problem" : `all ${removed.length} problems`} listed above. ` : "") +
+      "The fixed version passed the same test again with new fake secrets. That means nothing bad showed up in the re-run, " +
+      "not that the code is guaranteed safe, so look over the changes before you use it."));
+    const row = el("div", "row-actions");
+    if (fix.download && fixId && !replaying) {
+      const a = el("a", "button", "Download fixed version"); a.href = `/api/scans/${fixId}/fixed.zip`;
+      a.onclick = async (e) => {
+        // Kept for an hour and cleared by a restart: explain instead of downloading an error page.
+        e.preventDefault();
+        const res = await fetch(a.href).catch(() => null);
+        if (res && res.ok) {
+          const link = el("a"); link.href = URL.createObjectURL(await res.blob());
+          link.download = `${((r.target && r.target.name) || "project").split("/").pop()}-fixed.zip`;
+          document.body.append(link); link.click(); link.remove();
+          note.textContent = "Downloaded. Unzip it and look over the changes before you use it.";
           return;
         }
-        state.alook.lastOutcome = "failed";
-        el.alookCopyBtn.hidden = false;
-        setAlookStatusBanner(
-          "failed",
-          "Alook delivery failed",
-          extractErrorDetail(data, "The server returned HTTP " + res.status + ".") +
-            " You can copy the redacted review card below as a manual fallback."
-        );
-        updateAlookSendButton();
-        return;
-      }
-
-      const sendStatus = data && typeof data.status === "string" ? data.status : "failed";
-      const serverMsg = extractErrorDetail(data, "");
-      state.alook.lastOutcome = sendStatus;
-
-      if (sendStatus === "accepted") {
-        state.alook.sentCardJson = JSON.stringify(cardSnapshot);
-        el.alookCopyBtn.hidden = true;
-        setAlookStatusBanner(
-          "accepted",
-          "Webhook accepted by Alook",
-          (serverMsg ? serverMsg + ". " : "") +
-            "This confirms the webhook accepted the request, not that a reply has arrived. Check the Alook room to verify the posted card and view any responses."
-        );
-      } else if (sendStatus === "uncertain") {
-        // Spec: Do NOT offer manual copy fallback on uncertain; instruct user to check room first.
-        el.alookCopyBtn.hidden = true;
-        setAlookStatusBanner(
-          "uncertain",
-          "Delivery uncertain \u2014 check the Alook room first",
-          (serverMsg ? serverMsg + ". " : "") +
-            "The webhook timed out or returned an uncertain status. Check the Alook room before trying again to avoid duplicate posts."
-        );
-      } else if (sendStatus === "unavailable") {
-        el.alookCopyBtn.hidden = false;
-        setAlookStatusBanner(
-          "unavailable",
-          "Alook webhook unavailable",
-          (serverMsg ? serverMsg + ". " : "The Alook integration is currently unavailable. ") +
-            "Use Copy Redacted Review Card below as a manual fallback."
-        );
-      } else {
-        el.alookCopyBtn.hidden = false;
-        setAlookStatusBanner(
-          "failed",
-          "Could not deliver to Alook",
-          (serverMsg ? serverMsg + ". " : "The webhook did not accept the request. ") +
-            "Use Copy Redacted Review Card below as a manual fallback."
-        );
-      }
-
-      updateAlookSendButton();
-    } catch (err) {
-      state.alook.sending = false;
-
-      if (err && err.name === "AbortError") {
-        state.alook.lastOutcome = "uncertain";
-        el.alookCopyBtn.hidden = true;
-        setAlookStatusBanner(
-          "uncertain",
-          "Delivery uncertain \u2014 check the Alook room first",
-          "The request timed out before receiving confirmation from Alook. Check the Alook room first before sending again."
-        );
-      } else {
-        state.alook.lastOutcome = "failed";
-        el.alookCopyBtn.hidden = false;
-        setAlookStatusBanner(
-          "failed",
-          "Network error while sending to Alook",
-          "Could not reach the SafeRun server to send the card. Use Copy Redacted Review Card below as a manual fallback."
-        );
-      }
-      updateAlookSendButton();
-    }
-  }
-
-  function buildPlainTextReviewCard(card) {
-    const lines = [
-      "SafeRun Redacted Review Card",
-      "Check ID: " + (card.check_id || "unknown"),
-      "Verdict: " + (card.verdict || "unknown"),
-      "Evidence IDs: " + (Array.isArray(card.evidence_ids) && card.evidence_ids.length ? card.evidence_ids.join(", ") : "none"),
-      "Coverage gaps: " + (Array.isArray(card.coverage_gaps) && card.coverage_gaps.length ? card.coverage_gaps.join("; ") : "none"),
-    ];
-    if (typeof card.question === "string" && card.question.trim()) {
-      lines.push("Question: " + card.question.trim());
-    }
-    return lines.join("\n");
-  }
-
-  async function copyRedactedCard() {
-    if (!state.alook.previewCard) {
-      return;
-    }
-    const text = buildPlainTextReviewCard(state.alook.previewCard);
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const tmp = document.createElement("textarea");
-        tmp.value = text;
-        tmp.setAttribute("readonly", "");
-        tmp.style.position = "fixed";
-        tmp.style.left = "-9999px";
-        document.body.appendChild(tmp);
-        tmp.select();
-        document.execCommand("copy");
-        document.body.removeChild(tmp);
-      }
-      el.alookCopyLabel.textContent = "Copied redacted card";
-      window.setTimeout(function () {
-        el.alookCopyLabel.textContent = "Copy Redacted Review Card";
-      }, 2800);
-    } catch (_err) {
-      el.alookCopyLabel.textContent = "Copy failed \u2014 select preview text";
-      window.setTimeout(function () {
-        el.alookCopyLabel.textContent = "Copy Redacted Review Card";
-      }, 3200);
-    }
-  }
-
-  // =========================================================================
-  // Navigation & Event Listeners
-  // =========================================================================
-  function returnToSetup() {
-    stopActiveRunTimers();
-    state.runToken += 1;
-    state.activeCheckId = null;
-    if (el.heroIntro) el.heroIntro.hidden = false;
-    el.analysisSection.hidden = true;
-    el.reportSection.hidden = true;
-    el.scannerSection.hidden = false;
-    clearFormError();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function bindEvents() {
-    el.purposeInput.addEventListener("input", updatePurposeCounter);
-    el.consentCheckbox.addEventListener("change", updateRunButtonState);
-
-    el.scanForm.addEventListener("submit", function (evt) {
-      evt.preventDefault();
-      if (!el.consentCheckbox.checked) {
-        showFormError("Please confirm consent before running a check.");
-        el.consentCheckbox.focus();
-        return;
-      }
-      const trimmedPurpose = el.purposeInput.value.trim();
-      const payload = {
-        kind: "sample",
-        value: getSelectedSample(),
-        purpose: trimmedPurpose || "Offline calculator",
-        consent: true,
+        const why = res && res.status === 404
+          ? "The fixed version is no longer kept. SafeRun keeps it for an hour, and a restart clears it. Press Fix and re-run to make it again."
+          : "Couldn't reach SafeRun to download it. Check your internet connection and try again.";
+        note.textContent = why;
       };
-      startCheck(payload);
-    });
-
-    el.retryCheckBtn.addEventListener("click", function () {
-      if (state.lastRequestPayload) {
-        startCheck(state.lastRequestPayload);
-      } else {
-        returnToSetup();
-      }
-    });
-
-    el.cancelCheckBtn.addEventListener("click", returnToSetup);
-    el.newCheckBtn.addEventListener("click", returnToSetup);
-
-    el.alookQuestion.addEventListener("input", function () {
-      updateAlookCounter();
-      scheduleAlookPreview();
-    });
-
-    document.querySelectorAll(".chip-btn[data-suggestion]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        const text = btn.getAttribute("data-suggestion") || "";
-        el.alookQuestion.value = text.slice(0, 500);
-        updateAlookCounter();
-        el.alookQuestion.focus();
-        scheduleAlookPreview();
-      });
-    });
-
-    el.alookSendBtn.addEventListener("click", sendToAlook);
-    el.alookCopyBtn.addEventListener("click", copyRedactedCard);
+      row.append(a);
+      row.append(action("Try the fixed app", async () => {
+        try {
+          const body = await ask(`/api/scans/${fixId}/try`, {});
+          begin(body.id, null, null);
+          $("run-title").textContent = `Trying the fixed version of ${(r.target && r.target.name) || "the project"}`;
+          window.scrollTo(0, 0);
+        } catch (err) { note.textContent = err.message; }
+      }));
+    } else if (replaying) {
+      box.append(el("p", "small", "In a live check you could download the fixed version or try it here. This is a recording, so the files are gone."));
+    }
+    if ((fix.edits || []).length) row.append(action("Copy the changes", () => copyChanges(fix.edits, note)));
+    row.append(action("Check something else", checkAnother));
+    box.append(row);
+  } else {
+    box.className = "next-block bad";
+    box.append(el("h4", null, fix.applied ? "What next: don't use this code yet" : "What next: no fix to use"));
+    box.append(el("p", null, fix.applied
+      ? "The fix didn't pass the re-run (something risky still happened, or the app stopped working), so neither the original nor the patched code is safe to use. You can ask for another fix, or find a different tool."
+      : `${((r.notes || [])[0] || "No fix could be made.").replace(/ No fix was applied, so there was nothing to prove\.$/, "")} ` +
+        "The original code is still unsafe, so don't install it. You can try again later, or find a different tool."));
+    const row = el("div", "row-actions");
+    if (!replaying) row.append(action("Try the fix again", () => { $("fix").disabled = false; $("fix").click(); }));
+    if ((fix.edits || []).length) row.append(action("Copy the attempted changes", () => copyChanges(fix.edits, note)));
+    row.append(action("Check something else", checkAnother));
+    box.append(row);
   }
+  const note = el("p", "done-note"); note.setAttribute("role", "status"); box.append(note);
+}
 
-  // Initialize
-  updatePurposeCounter();
-  updateAlookCounter();
-  updateRunButtonState();
-  bindEvents();
-  checkHealth();
-})();
+async function copyChanges(edits, note) {
+  const text = edits.map((e) => e.diff || "").join("\n");
+  try { await navigator.clipboard.writeText(text); note.textContent = "Copied the changes as a patch."; }
+  catch {
+    note.textContent = "Your browser blocked copying. Select the changes shown above and copy them by hand.";
+  }
+}
+
+function compareNext(d) {
+  const box = $("cmp-next"); box.replaceChildren(); box.className = "next-block" + (d.verdict === "riskier" ? " bad" : "");
+  const text = {
+    riskier: `Stay on ${d.old}. Don't update to ${d.new} until its new behaviour is explained by the maker, for example in its release notes.`,
+    safer: `Updating to ${d.new} removes risky behaviour that ${d.old} had, so updating is the better choice.`,
+    same: `Nothing new and risky showed up in ${d.new}, so updating looks fine from this run. Check again when the next version comes out.`,
+    incomplete: "One version couldn't be checked fully, so this isn't an all-clear. Run the comparison again, or check each version on its own.",
+  }[d.verdict] || "";
+  box.append(el("h4", null, "What next"), el("p", null, text));
+  const row = el("div", "row-actions");
+  row.append(action("Check something else", () => $("cmp-again").click()));
+  box.append(row);
+}
+
+// Last, once everything above exists: show what the address names, then ask what this server can do.
+route();
+loadConfig();

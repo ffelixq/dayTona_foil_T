@@ -3,4 +3,5 @@ uvicorn>=0.34,<1
 python-dotenv>=1,<2
 httpx>=0.28,<1
 pytest>=8,<10
-daytona==2.17.0
+# The classic Daytona API lives in the SDK's v0 namespace, which needs this extra.
+daytona[v0-sdk]==2.18.0

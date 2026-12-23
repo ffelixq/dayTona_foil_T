@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SafeRun · checking a download</title>
+  <link rel="stylesheet" href="check.css">
+</head>
+<body>
+  <main>
+    <p class="kicker">SafeRun held this download</p>
+    <h1 id="file">Checking your download</h1>
+    <p class="dim mono" id="source"></p>
+
+    <section class="status" id="status">
+      <div class="spinner" id="spinner" aria-hidden="true"></div>
+      <div>
+        <p id="stage">Starting a throwaway sandbox…</p>
+        <p class="dim small" id="detail">SafeRun runs it with fake secrets planted, clicks through it, and watches what it touches. Usually 1 to 3 minutes.</p>
+      </div>
+    </section>
+
+    <ol class="feed" id="feed" aria-live="polite"></ol>
+
+    <section class="verdict" id="verdict" hidden>
+      <span class="badge" id="badge"></span>
+      <h2 id="headline"></h2>
+      <p id="summary"></p>
+      <ul id="findings"></ul>
+      <p class="dim small" id="cleanup"></p>
+    </section>
+
+    <p class="error" id="error" role="alert"></p>
+
+    <div class="actions">
+      <button id="download" class="ghost" disabled>Download anyway</button>
+      <button id="cancel" class="primary">Cancel download</button>
+      <button id="again" class="ghost" hidden>Try again</button>
+      <a id="report" href="#" target="_blank" rel="noopener" hidden>Full report on SafeRun</a>
+    </div>
+  </main>
+  <script type="module" src="check.js"></script>
+</body>
+</html>
