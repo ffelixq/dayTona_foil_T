@@ -11,4 +11,4 @@ COPY replays ./replays
 ENV PYTHONUNBUFFERED=1 SAFERUN_LIVE=true SAFERUN_MAX_RUNNING=2 SAFERUN_PER_IP_PER_HOUR=4 SAFERUN_PER_DAY=25 SAFERUN_LOCAL_DEMOS=false
 EXPOSE 8000
 USER nobody
-CMD ["sh", "-c", "uvicorn saferun.app:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uvicorn saferun.app:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown 10"]

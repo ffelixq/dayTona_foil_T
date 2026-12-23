@@ -143,7 +143,27 @@ def resolve_versions(body: CompareRequest, cfg: dict) -> tuple[Target, str, list
     return base, runner, [(v, Target(base.kind, base.name, v, base.url)) for v in (body.old, body.new)]
 
 
-app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None)
+TASKS: set[asyncio.Task] = set()   # running checks, so a shutdown can clean up their sandboxes
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    yield
+    # The host is stopping this server (a redeploy). Cancel running checks so each one deletes
+    # its sandbox now instead of leaving it for Daytona's 30-minute time limit.
+    for task in list(TASKS):
+        task.cancel()
+    if TASKS:
+        await asyncio.wait(list(TASKS), timeout=20)
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+
+
+app = FastAPI(title="SafeRun", docs_url=None, redoc_url=None, lifespan=lifespan)
 SCANS: dict[str, Scan] = {}
 RECENT: dict[str, list[float]] = {}
 DAILY: list[float] = []      # start times of checks in the last 24 hours, all visitors
@@ -358,7 +378,7 @@ async def start_scan(body: StartRequest, request: Request) -> dict:
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], target, runner, interactive=body.interactive)
     SCANS[scan.id] = scan
-    asyncio.create_task(run(scan))
+    _spawn(run(scan))
     return {"id": scan.id, "target": {"kind": target.kind, "name": target.name, "url": target.url
                                        if target.kind != "local" else f"demo:{target.name}"}, "runner": runner}
 
@@ -422,7 +442,7 @@ async def fix_scan(scan_id: str, request: Request) -> dict:
     scan = Scan(uuid.uuid4().hex[:12], before.target, before.runner, mode="fix", before=before.report,
                 parent=before.id)
     SCANS[scan.id] = scan
-    asyncio.create_task(run(scan))
+    _spawn(run(scan))
     return {"id": scan.id, "parent": before.id, "mode": "fix"}
 
 
@@ -461,7 +481,7 @@ async def compare_versions(body: CompareRequest, request: Request) -> dict:
     _forget_old()
     scan = Scan(uuid.uuid4().hex[:12], target, runner, mode="compare", versions=versions)
     SCANS[scan.id] = scan
-    asyncio.create_task(run(scan))
+    _spawn(run(scan))
     return {"id": scan.id, "mode": "compare", "old": body.old, "new": body.new}
 
 
@@ -475,7 +495,7 @@ async def list_demo_versions(name: str) -> dict:
 def _get(scan_id: str) -> Scan:
     scan = SCANS.get(scan_id)
     if not scan:
-        raise HTTPException(404, "No check with that id.")
+        raise HTTPException(404, "SafeRun doesn't know that check. It was probably lost when the site restarted, so run it again.")
     return scan
 
 

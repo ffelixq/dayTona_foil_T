@@ -137,7 +137,12 @@ class SafeRun:
 
     def result(self, scan: str, target: str = "") -> Result:
         """The state of a started check right now."""
-        answer = self.call(f"/api/scans/{scan}")
+        try:
+            answer = self.call(f"/api/scans/{scan}")
+        except Unavailable as error:
+            if error.status == 404:   # the server restarted and lost it: never read that as a result
+                return Result(target, "unchecked", "the check was lost because SafeRun restarted; try again", scan=scan)
+            raise
         if not answer.get("done"):
             return Result(target, "running", "the check is still running", scan=scan)
         report = answer.get("report")

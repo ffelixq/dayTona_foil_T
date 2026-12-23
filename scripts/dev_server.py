@@ -20,4 +20,5 @@ if not os.environ.get("LLM_API_KEY"):
     from local_fix import StubAnalyst  # noqa: E402
     appmod.Analyst = StubAnalyst
 
-uvicorn.run(appmod.app, host="127.0.0.1", port=int(sys.argv[1]) if len(sys.argv) > 1 else 8765)
+uvicorn.run(appmod.app, host="127.0.0.1", port=int(sys.argv[1]) if len(sys.argv) > 1 else 8765,
+            timeout_graceful_shutdown=10)

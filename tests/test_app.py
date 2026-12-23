@@ -162,3 +162,26 @@ def test_skill_reading_has_its_own_limits(client, monkeypatch):
     monkeypatch.setenv("SAFERUN_PER_DAY", "1")
     assert client.post("/api/skills/review", json=body).json()["reviewed"] is True
     assert client.post("/api/skills/review", json=body).status_code == 429
+
+
+def test_unknown_check_says_it_was_lost(client):
+    r = client.get("/api/scans/0123456789ab")
+    assert r.status_code == 404 and "restarted" in r.json()["detail"]
+
+
+def test_shutdown_cancels_running_checks(monkeypatch):
+    import asyncio
+    cleaned = []
+
+    async def slow_run(scan):
+        try:
+            await asyncio.sleep(60)
+        finally:
+            cleaned.append(scan.id)
+
+    monkeypatch.setenv("SAFERUN_LOCAL_DEMOS", "true")
+    appmod.SCANS.clear(); appmod.RECENT.clear(); appmod.DAILY.clear()
+    monkeypatch.setattr(appmod, "run", slow_run)
+    with TestClient(appmod.app) as c:
+        scan_id = c.post("/api/scans", json={"target": "demo:tidy-todo"}).json()["id"]
+    assert cleaned == [scan_id]   # leaving the app cancelled the check, so its sandbox clean-up ran

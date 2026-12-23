@@ -67,6 +67,14 @@ async function main() {
   if (!res.ok) return fail(body.detail || "SafeRun refused the check.");
   $("report").href = `${server}/?scan=${body.id}`; $("report").hidden = false;
   const source = new EventSource(`${server}/api/scans/${body.id}/events`);
+  source.onerror = async () => {
+    // EventSource retries by itself; a check the server no longer knows was lost in a restart.
+    const status = await fetch(`${server}/api/scans/${body.id}`).then((r) => r.status).catch(() => 0);
+    if (status === 404 && !done) {
+      source.close();
+      fail("The check was lost because SafeRun restarted, so there is no verdict. Reload this tab to check it again.");
+    }
+  };
   source.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.type === "stage" && msg.state === "running") setStage(STAGES[msg.stage] || msg.stage);

@@ -85,8 +85,36 @@ function reset() {
   belt($("fix-stages"), STAGE_NAMES_FIX); $("diffs").replaceChildren(); $("proof").hidden = true;
 }
 
+let currentTarget = null;
+
+// The server forgot this check, almost always because the site restarted (a new deploy). Say so
+// plainly and offer to start it again; never leave the page looking busy.
+async function checkLost(id, onLost, tries = 6) {
+  if (!id || replaying) return false;
+  const res = await fetch(`/api/scans/${id}`).catch(() => null);
+  if (res && res.status === 404) { onLost(); return true; }
+  // No answer at all: the site may be restarting right now, so look again shortly.
+  if (!res && tries > 0) setTimeout(() => checkLost(id, onLost, tries - 1), 5000);
+  return false;
+}
+
+function showLost() {
+  if (source) source.close();
+  $("finish").hidden = true; $("work").classList.remove("running");
+  $("frame").hidden = true; $("frame").removeAttribute("src"); $("frame-empty").hidden = false;
+  $("frame-empty").textContent = "This check was lost because SafeRun restarted. Nothing was decided about this code.";
+  $("preview-label").textContent = "Lost";
+  const note = $("stages").querySelector(".stage-note");
+  note.textContent = "This check was lost because SafeRun restarted, so there is no verdict. ";
+  if (currentTarget) {
+    const again = el("button", "ghost", "Run it again"); again.type = "button";
+    again.onclick = () => { $("target").value = currentTarget; start(); };
+    note.append(again);
+  }
+}
+
 function begin(id, url, target) {
-  current = id;
+  current = id; currentTarget = target || null;
   reset();
   $("run-title").textContent = target ? `Checking ${target.replace(/^demo:/, "")}` : "Checking";
   $("run-title").hidden = false; $("compare").hidden = true;
@@ -95,7 +123,8 @@ function begin(id, url, target) {
   if (replaying) $("replay-banner").textContent = `Replay of a recorded run (${day(replaying.recorded)}, ${replaying.runner === "live" ? "real Daytona sandbox" : "local stand-in sandbox"}). Nothing is running now.`;
   source = new EventSource(url || `/api/scans/${id}/events`);
   source.onmessage = (m) => handle(JSON.parse(m.data));
-  source.onerror = () => { /* EventSource reconnects and resumes from the last id */ };
+  // EventSource reconnects and resumes by itself; only a check the server no longer knows is final.
+  source.onerror = () => { checkLost(id, showLost); };
 }
 
 function handle(msg) {
@@ -285,7 +314,12 @@ function jump(id) {
 }
 
 $("start").addEventListener("submit", start);
-$("finish").onclick = async () => { $("finish").disabled = true; await fetch(`/api/scans/${current}/finish`, { method: "POST" }); $("finish").disabled = false; };
+$("finish").onclick = async () => {
+  $("finish").disabled = true;
+  const res = await fetch(`/api/scans/${current}/finish`, { method: "POST" }).catch(() => null);
+  $("finish").disabled = false;
+  if (res && res.status === 404) showLost();
+};
 $("again").onclick = () => { replaying = null; $("replay-banner").hidden = true; reset(); $("intro").hidden = false; $("run-title").hidden = true; $("stages").hidden = true; $("work").hidden = true; window.scrollTo(0, 0); };
 loadConfig();
 // Follow a check that was started elsewhere, such as by the browser extension.
@@ -310,6 +344,10 @@ $("fix").onclick = async () => {
   if (fixSource) fixSource.close();
   fixSource = new EventSource(`/api/scans/${body.id}/events`);
   fixSource.onmessage = (m) => fixHandle(JSON.parse(m.data));
+  fixSource.onerror = () => checkLost(body.id, () => {
+    fixSource.close(); $("fix").disabled = false;
+    $("fix-error").textContent = "This fix check was lost because SafeRun restarted, so nothing was proven. Press Fix and re-run to try again.";
+  });
 };
 
 function fixHandle(msg) {
@@ -388,6 +426,10 @@ function beginCompare(id, body, url) {
   const counts = {}; const sideOf = (v) => (v === body.old ? "old" : "new");
   if (cmpSource) cmpSource.close();
   cmpSource = new EventSource(url || `/api/scans/${id}/events`);
+  cmpSource.onerror = () => checkLost(id, () => {
+    cmpSource.close();
+    for (const side of ["old", "new"]) $(`cmp-${side}-count`).textContent = "Lost because SafeRun restarted, so there is no comparison. Press Check something else to start it again.";
+  });
   cmpSource.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     const side = msg.version ? sideOf(msg.version) : null;

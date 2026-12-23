@@ -101,6 +101,8 @@ class FakeSafeRun:
                 return self.reply(201, {"id": "0123456789ab"})
 
             def do_GET(self):
+                if getattr(outer, "lost", False):
+                    return self.reply(404, {"detail": "SafeRun doesn't know that check."})
                 self.reply(200, {"done": True, "report": outer.report})
 
             def log_message(self, *args):
@@ -165,6 +167,12 @@ def test_server_down_or_refusing_asks(tmp_path, fake):
     fake.start_error = (429, {"detail": "You've hit the hourly limit for checks."})
     out = bash(tmp_path, fake.url, "npm install x")
     assert out["permissionDecision"] == "ask" and "hourly limit" in out["permissionDecisionReason"]
+
+
+def test_check_lost_in_a_restart_asks(tmp_path, fake):
+    fake.lost = True
+    out = bash(tmp_path, fake.url, "npm install x")
+    assert out["permissionDecision"] == "ask" and "restarted" in out["permissionDecisionReason"]
 
 
 def test_ordinary_command_makes_no_request(tmp_path, fake):
