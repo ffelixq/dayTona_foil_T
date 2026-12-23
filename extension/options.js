@@ -1,17 +1,23 @@
-import { DEFAULT_SERVER } from "./rules.js";
+import { currentServer, readAddress } from "./rules.js";
 
 const input = document.getElementById("server");
-chrome.storage.sync.get("server").then(({ server }) => { input.value = server || DEFAULT_SERVER; });
+const note = document.getElementById("saved");
+currentServer().then((server) => { input.value = server; });
 document.getElementById("save").onclick = async () => {
-  let value = input.value.trim().replace(/\/+$/, "") || DEFAULT_SERVER;
-  const note = document.getElementById("saved");
-  try { new URL(value); } catch { note.textContent = "That isn't a web address."; return; }
-  if (value.startsWith("https://")) {
-    // A hosted SafeRun needs permission to talk to that site; Chrome asks the person.
-    const ok = await chrome.permissions.request({ origins: [`${new URL(value).origin}/*`] });
-    if (!ok) { note.textContent = "Chrome didn't allow it, so nothing changed."; return; }
+  const { server, problem } = readAddress(input.value);
+  if (problem) { note.textContent = `Not saved. ${problem}`; return; }
+  try {
+    if (server.startsWith("https://")) {
+      // A hosted SafeRun needs permission to talk to that site; Chrome asks the person.
+      const ok = await chrome.permissions.request({ origins: [`${new URL(server).origin}/*`] });
+      if (!ok) { note.textContent = "Not saved. Chrome needs your permission to contact that address. Press Save and choose Allow."; return; }
+    }
+    await chrome.storage.sync.set({ server });
+  } catch (error) {
+    note.textContent = `Not saved. Chrome said: ${error.message}. Try again.`;
+    return;
   }
-  await chrome.storage.sync.set({ server: value });
+  input.value = server;
   chrome.action.setBadgeText({ text: "" });
   note.textContent = "Saved.";
 };

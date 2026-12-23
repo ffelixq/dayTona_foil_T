@@ -91,7 +91,7 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 /plugin install saferun --marketplace ffelixq/daytona_foil_t
 ```
 
-Tests: `pytest -q` (130 tests, including a real `strace` run when available).
+Tests: `pytest -q` (184 tests, including a real `strace` run when available). `NODE_PATH=$(npm root -g) node tests/extension_failures.cjs` forces each failure on the Chrome extension in a real browser; it needs Playwright and a free port 8000.
 
 ## Host it on Railway
 
