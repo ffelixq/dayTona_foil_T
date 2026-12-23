@@ -19,6 +19,8 @@
 </header>
 
 <main>
+  <noscript><p class="site-status">SafeRun needs JavaScript to run a check. Turn it on for this site, then reload the page.</p></noscript>
+  <p class="site-status" id="site-status" role="status" hidden></p>
   <div id="intro">
     <section class="hero">
       <div class="pitch">
@@ -31,6 +33,7 @@
             <button type="submit" id="go">Run it safely</button>
           </div>
           <p class="error" id="start-error" role="alert"></p>
+          <p class="resume" id="resume" hidden></p>
           <div class="demos" id="demos"></div>
         </form>
       </div>
@@ -146,6 +149,12 @@
       <div class="lane"><h3 id="cmp-old-h"></h3><div class="stages" id="cmp-old-stages"></div><p class="latest" id="cmp-old-count"></p></div>
       <div class="lane"><h3 id="cmp-new-h"></h3><div class="stages" id="cmp-new-stages"></div><p class="latest" id="cmp-new-count"></p></div>
     </div>
+    <div class="slab" id="cmp-stopped" role="alert" hidden>
+      <p class="stamp">No result</p>
+      <h2 id="cmp-stopped-why"></h2>
+      <p class="stopped-note">Nothing was decided, so don't treat the update as safe.</p>
+      <button type="button" id="cmp-stopped-again">Compare again</button>
+    </div>
     <div id="cmp-result" hidden>
       <div class="slab" id="cmp-slab">
         <div class="proof-row">
@@ -165,6 +174,16 @@
 
   <h2 class="run-title" id="run-title" hidden></h2>
   <section class="stages" id="stages" hidden aria-label="Progress"></section>
+
+  <section class="slab" id="stopped" role="alert" hidden>
+    <p class="stamp">No verdict</p>
+    <h2 id="stopped-why"></h2>
+    <p class="stopped-note">Nothing was decided about this code, so don't treat it as safe.</p>
+    <div class="stopped-actions">
+      <button type="button" id="stopped-again">Run it again</button>
+      <button type="button" id="stopped-other" class="ghost">Check something else</button>
+    </div>
+  </section>
 
   <section class="work" id="work" hidden>
     <div class="tray">
