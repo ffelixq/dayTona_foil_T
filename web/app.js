@@ -663,7 +663,8 @@ function proofNext(r) {
     box.append(el("h4", null, fix.applied ? "What next: don't use this code yet" : "What next: no fix to use"));
     box.append(el("p", null, fix.applied
       ? "The fix didn't pass the re-run (something risky still happened, or the app stopped working), so neither the original nor the patched code is safe to use. You can ask for another fix, or find a different tool."
-      : "No fix could be made, so the original code is still unsafe. Don't install it. You can try again later, or find a different tool."));
+      : `${((r.notes || [])[0] || "No fix could be made.").replace(/ No fix was applied, so there was nothing to prove\.$/, "")} ` +
+        "The original code is still unsafe, so don't install it. You can try again later, or find a different tool."));
     const row = el("div", "row-actions");
     if (!replaying) row.append(action("Try the fix again", () => { $("fix").disabled = false; $("fix").click(); }));
     if ((fix.edits || []).length) row.append(action("Copy the attempted changes", () => copyChanges(fix.edits, note)));
