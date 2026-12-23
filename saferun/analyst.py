@@ -116,6 +116,15 @@ def _batches(files: dict[str, str]) -> list[list[tuple[str, str]]] | None:
     return batches if len(batches) <= MAX_BATCHES else None
 
 
+# Words that promise a tool is all right. "SafeRun" itself doesn't match.
+VOUCHES = re.compile(r"\b(safe|safely|safety|secure|securely|harmless|benign|trust(?:ed|worthy)?|legitimate|clean|"
+                     r"risk[- ]free|malware[- ]free|no (?:risks?|threats?|danger)|"
+                     r"(?:not|isn't|is not) (?:malicious|dangerous|harmful)|"
+                     r"confirm(?:s|ed)?|prove[sdn]?|guarantee[sd]?|verif(?:y|ies|ied)|"
+                     r"(?:fine|okay|ok) to (?:use|install|run)|(?:can|may) (?:use|install|run) it|"
+                     r"without (?:worry|concern)|confiden(?:t|tly|ce))\b", re.I)
+
+
 class Analyst:
     def __init__(self, config: LLMConfig | None, *, transport: httpx.AsyncBaseTransport | None = None,
                  timeout: float = 40) -> None:
@@ -253,6 +262,11 @@ class Analyst:
         system = ("You explain a security check result to a non-technical person. The status is already decided; "
                   "never change it, never add facts that are not in the data, never promise the tool is 100% safe. "
                   "Never call the tool safe: a clean result means no concerns were found in this one run. "
+                  "The test ran in a disposable sandbox with fake secrets, and nothing it sent got out, so never say "
+                  "the reader's real secrets were exposed, or tell them to remove it or change passwords as if they "
+                  "had run it. Such advice must start with 'If you already installed it'. "
+                  "Never call it harmless, trustworthy, secure or fine to use either, and never say SafeRun confirms "
+                  "or proves anything about it. "
                   "Say what it claims to be, what it actually did, why that matters, and one practical next step. "
                   'Return {"headline": at most 14 words, "summary": 2-3 short sentences, '
                   '"next_step": one sentence, "cited": [event ids you relied on]}.')
@@ -268,8 +282,17 @@ class Analyst:
             return fallback, False
         if re.search(r"(100% safe|completely safe|totally safe|guaranteed|no risk)", headline + " " + summary, re.I):
             return fallback, False
+        if verdict["status"] in ("safe", "incomplete"):
+            # One clean run proves nothing about the next, so the AI only gets to describe what happened:
+            # the headline and advice are fixed, and any sentence that vouches for the tool is dropped.
+            kept = [x for x in re.split(r"(?<=[.!?])\s+", summary) if not VOUCHES.search(x)]
+            if not kept:
+                return fallback, False
+            return {**fallback, "summary": " ".join(kept), "cited": cited}, True
         if re.search(r"\bsafe\b", headline, re.I):
             headline = fallback["headline"]  # one run can't prove a tool safe; keep the standard wording
+        if verdict["status"] == "malicious":
+            next_step = fallback["next_step"]  # the advice that matters most is fixed, not left to the AI
         return {"headline": headline, "summary": summary, "next_step": next_step or fallback["next_step"],
                 "cited": cited}, True
 
