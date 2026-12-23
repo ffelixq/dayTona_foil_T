@@ -16,9 +16,11 @@ says so.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +50,20 @@ def _network_keywords(readme: str) -> str:
     if OFFLINE_WORDS.search(text):
         return "none"
     return "unknown"
+
+
+def _asked_wait(response: httpx.Response) -> float:
+    try:
+        return float(response.headers.get("retry-after", "2"))
+    except ValueError:
+        return 2.0
+
+
+# Groq's free allowance is small, so answers are reused: the same question (same repo files, same
+# findings) gets the same answer without a new request. Kept in memory for a day.
+CACHE: dict[str, tuple[float, dict]] = {}
+CACHE_S = 86400
+OUT_UNTIL: dict[str, float] = {}   # model -> time its allowance should be back
 
 
 def _retry_after(response: httpx.Response) -> float:
@@ -122,9 +138,21 @@ class Analyst:
         models = [self.config.model] + ([self.config.fallback_model] if self.config.fallback_model else [])
         if light:
             models.reverse()
+        key = hashlib.sha256(f"{max_tokens}\0{system}\0{user}".encode()).hexdigest()
+        now = time.time()
+        hit = CACHE.get(key)
+        if hit and now - hit[0] < CACHE_S:
+            self.calls.append({"model": "cache", "ok": True, "reason": None})
+            return json.loads(json.dumps(hit[1]))
+        resting = [m for m in models if OUT_UNTIL.get(m, 0) > now]
+        for model in resting:   # out of requests: don't spend time (or requests) asking again yet
+            self.calls.append({"model": model, "ok": False, "reason": "HTTP 429"})
+        models = [m for m in models if m not in resting]
         async with httpx.AsyncClient(base_url=self.config.base_url, timeout=self._timeout,
                                      transport=self._transport) as client:
             for model in [m for m in models for _ in range(2)]:   # each model gets one retry
+                if OUT_UNTIL.get(model, 0) > time.time():
+                    continue
                 try:
                     body = {"model": model, "temperature": 0.2, "max_tokens": max_tokens,
                             "response_format": {"type": "json_object"},
@@ -143,7 +171,11 @@ class Analyst:
                     if response.status_code in (401, 403):
                         return None
                     if response.status_code == 429:
-                        # Rate limited: wait as long as Groq asks (capped), then retry.
+                        asked = _asked_wait(response)
+                        if asked > 30:   # the allowance is used up, not a brief burst: stop asking
+                            OUT_UNTIL[model] = time.time() + min(asked, 3600)
+                            continue
+                        # Rate limited for a moment: wait as long as Groq asks (capped), then retry.
                         await asyncio.sleep(_retry_after(response))
                     continue
                 try:
@@ -154,6 +186,9 @@ class Analyst:
                     continue
                 if isinstance(parsed, dict):
                     self.calls.append({"model": model, "ok": True, "reason": None})
+                    if len(CACHE) > 500:
+                        CACHE.clear()
+                    CACHE[key] = (time.time(), parsed)
                     return parsed
         return None
 
@@ -221,7 +256,8 @@ class Analyst:
                   "Say what it claims to be, what it actually did, why that matters, and one practical next step. "
                   'Return {"headline": at most 14 words, "summary": 2-3 short sentences, '
                   '"next_step": one sentence, "cited": [event ids you relied on]}.')
-        parsed = await self._chat(system, "Result (trusted, from SafeRun):\n" + json.dumps(facts)[:12000], max_tokens=500)
+        parsed = await self._chat(system, "Result (trusted, from SafeRun):\n" + json.dumps(facts)[:12000], max_tokens=500,
+                                  light=True)
         fallback = template_explanation(verdict, promise)
         if not parsed:
             return fallback, False

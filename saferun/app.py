@@ -250,6 +250,8 @@ async def run(scan: Scan) -> None:
                          f"SafeRun's side ({type(error).__name__}). Nothing was decided about this code, so "
                          "don't treat it as safe. Run it again; if it keeps happening, try later."})
     finally:
+        if isinstance(scan.report, dict):
+            scan.report["id"] = scan.id   # lets the page offer the fixed version for this check
         _running -= 1
         scan.done = True
         await scan.emit({"type": "end"})
