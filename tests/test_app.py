@@ -188,3 +188,15 @@ def test_shutdown_cancels_running_checks(monkeypatch):
     with TestClient(appmod.app) as c:
         scan_id = c.post("/api/scans", json={"target": "demo:tidy-todo"}).json()["id"]
     assert cleaned == [scan_id]   # leaving the app cancelled the check, so its sandbox clean-up ran
+
+
+def test_extension_download_unzips_to_one_loadable_folder(client):
+    import io, json as j, zipfile
+    r = client.get("/downloads/saferun-extension.zip")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = z.namelist()
+    assert all(n.startswith("saferun-extension/") for n in names)
+    manifest = j.loads(z.read("saferun-extension/manifest.json"))
+    for f in [manifest["background"]["service_worker"], *(manifest.get("icons") or {}).values()]:
+        assert f"saferun-extension/{f}" in names

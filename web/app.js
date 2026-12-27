@@ -961,3 +961,9 @@ function compareNext(d) {
 // Last, once everything above exists: show what the address names, then ask what this server can do.
 route();
 loadConfig();
+
+// ---- Get SafeRun: copy the Claude Code install commands
+$("copy-plugin").onclick = async () => {
+  try { await navigator.clipboard.writeText($("plugin-cmd").textContent); $("copy-note").textContent = "Copied."; }
+  catch { $("copy-note").textContent = "Your browser blocked copying. Select the commands and copy them by hand."; }
+};

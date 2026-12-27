@@ -245,3 +245,22 @@ footer { padding: 28px var(--gutter) 40px; font-size: 0.9rem; color: var(--soft)
 .next-block.bad { border-color: var(--red); }
 .next-block .done-note { font-size: 0.875rem; margin-top: 8px; }
 @media (max-width: 900px) { .slab-text .next-actions { grid-column: 1; } }
+
+/* Get SafeRun: the extension and the Claude Code guard */
+.top-right { display: flex; align-items: center; gap: 18px; }
+.get-link { font-weight: 650; color: var(--blue); }
+.get { padding: 48px 0 56px; }
+.get h2 { font-size: 1.6rem; }
+.get-lede { color: var(--soft); margin: 8px 0 22px; }
+.get-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(20px, 3vw, 40px); }
+.get-card { border: 2px solid var(--ink); border-radius: 8px; padding: 22px 24px; }
+.get-card h3 { font-size: 1.15rem; margin-bottom: 8px; }
+.get-card p { margin: 0 0 14px; max-width: 60ch; }
+.get-card a.button { display: inline-block; font: 650 1rem var(--body); padding: 13px 20px; border-radius: 6px;
+  background: var(--blue); color: #fff; text-decoration: none; border: 1.5px solid var(--blue); }
+.get-card a.button:hover { background: #0d459f; }
+.get-card ol { margin: 16px 0 0; padding-left: 1.3em; display: grid; gap: 6px; }
+.get-card code, .get-card pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; }
+.get-card pre.cmd { background: var(--ice); padding: 12px 14px; border-radius: 6px; overflow-x: auto; margin: 0 0 12px; white-space: pre; }
+@media (max-width: 900px) { .get-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .get-link { display: none; } }
