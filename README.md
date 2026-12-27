@@ -151,15 +151,12 @@ replays/            recorded runs shown in replay mode
 
 ## Prior work and disclosure
 
-SafeRun started as a one-hour prototype at the **Daytona HackSprint Singapore on 19 December 2026** (last pre-ForgeHacks commit: `ae8822e`). That prototype ran two fixed calculator samples through a Daytona sandbox and asked an LLM for a verdict; its live sandbox path never ran because of a missing SDK extra.
+SafeRun started as a one-hour prototype at the **Daytona HackSprint Singapore on 19 December 2026** (last pre-ForgeHacks commit: `ae8822e`), built by Felix ([ffelixq](https://github.com/ffelixq)) with [louisyeoz](https://github.com/louisyeoz), [Oliverwyb](https://github.com/Oliverwyb) and [Imranrif](https://github.com/Imranrif). That prototype ran two fixed calculator samples through a Daytona sandbox and asked an LLM for a verdict; its live sandbox path never ran because of a missing SDK extra.
 
 Built during ForgeHacks (from 22 December 2026): the sponsor integrations were removed and everything else was rebuilt. That includes repo and package input, the fake-secret kit and leak matching, `strace` monitoring, the HTTPS traffic trap, the two-phase network with verified lock-down, the rules engine and promise table, the AI analyst on a free model, the live test drive with preview, detect-fix-prove, release watch, replay mode and the web interface.
 
 ## Team
 
-- Felix ([ffelixq](https://github.com/ffelixq))
-- [louisyeoz](https://github.com/louisyeoz)
-- [Oliverwyb](https://github.com/Oliverwyb)
-- [Imranrif](https://github.com/Imranrif)
+Felix ([ffelixq](https://github.com/ffelixq)) built and submitted SafeRun for ForgeHacks as a solo entry. The HackSprint teammates credited above worked on the original prototype only.
 
 Built with help from Claude (Anthropic) as a coding assistant.
