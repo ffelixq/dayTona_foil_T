@@ -9,6 +9,7 @@ COPY web ./web
 COPY demo ./demo
 COPY replays ./replays
 COPY extension ./extension
+COPY claude-plugin/scripts ./claude-plugin/scripts
 ENV PYTHONUNBUFFERED=1 SAFERUN_LIVE=true SAFERUN_MAX_RUNNING=2 SAFERUN_PER_IP_PER_HOUR=4 SAFERUN_PER_DAY=25 SAFERUN_LOCAL_DEMOS=false
 EXPOSE 8000
 USER nobody
