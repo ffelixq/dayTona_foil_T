@@ -12,7 +12,7 @@
     "server_url": {
       "type": "string",
       "title": "SafeRun address",
-      "description": "Where SafeRun is running. Keep the default if you run it on this computer.",
+      "description": "Where SafeRun is running. Keep the default to use the public SafeRun site.",
       "default": "https://daytonafoilt-production.up.railway.app"
     }
   }

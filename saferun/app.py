@@ -379,6 +379,51 @@ async def extension_download() -> Response:
                     headers={"Content-Disposition": 'attachment; filename="saferun-extension.zip"'})
 
 
+CONNECTOR_DIR = Path(__file__).resolve().parents[1] / "claude-plugin" / "scripts"
+CONNECTOR_README = """SafeRun connector for AI apps (MCP)
+
+Needs Python 3 (python3 on Mac and Linux, python on Windows). Nothing else to install.
+
+1. Keep this folder somewhere permanent, for example your home folder.
+2. Add this to your app's MCP settings, with the real path to mcp_server.py.
+   If the file already lists other servers, add only the "saferun" entry
+   inside "mcpServers" and keep the rest:
+   Claude Desktop: Settings > Developer > Edit Config
+   Cursor: ~/.cursor/mcp.json
+
+{
+  "mcpServers": {
+    "saferun": {
+      "command": "python3",
+      "args": ["/full/path/to/saferun-mcp/mcp_server.py"]
+    }
+  }
+}
+
+3. Quit the app completely and open it again.
+4. Try it: ask "Check npm:left-pad with SafeRun before installing it."
+
+Not yet tried inside Claude Desktop or Cursor; these steps follow their guides.
+The AI decides when to call SafeRun, and it can't stop an install by itself.
+To have installs blocked until they are checked, use the Claude Code guard.
+"""
+
+
+@app.get("/downloads/saferun-mcp.zip")
+async def connector_download() -> Response:
+    """The MCP connector for other AI apps: two standard-library Python files and a short guide."""
+    files = ["mcp_server.py", "client.py"]
+    if not all((CONNECTOR_DIR / name).is_file() for name in files):
+        raise HTTPException(404, "The connector isn't included on this server. Get it from the GitHub repository's claude-plugin folder.")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in files:
+            archive.write(CONNECTOR_DIR / name, f"saferun-mcp/{name}")
+        archive.writestr("saferun-mcp/README.txt", CONNECTOR_README)
+    return Response(buffer.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="saferun-mcp.zip"'})
+
+
 @app.get("/api/replays/{name}/events")
 async def replay_events(name: str, request: Request, speed: float = 1.0, after: int = -1) -> StreamingResponse:
     data = _replays().get(name) if REPLAY_NAME.match(name) else None

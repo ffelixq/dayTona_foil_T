@@ -15,7 +15,7 @@
     <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path fill="#d8a468" d="M3 8h26v19H3z"/><path fill="#1459c7" d="M3 8h13v19H3z"/><path fill="#c8102e" d="M14.5 3h3v26h-3z"/></svg>
     <span>SafeRun</span>
   </a>
-  <span class="top-right"><span id="mode" class="mode"></span> <a class="get-link" href="/#get">Get the extension</a></span>
+  <span class="top-right"><span id="mode" class="mode"></span> <a class="get-link" href="/#get">Get the add-ons</a></span>
 </header>
 
 <main>
@@ -142,7 +142,7 @@
 
     <section class="get" id="get" aria-labelledby="get-h">
       <h2 id="get-h">Get SafeRun</h2>
-      <p class="get-lede">Two free add-ons that use this site to check code automatically.</p>
+      <p class="get-lede">Free add-ons that use this site to check code automatically: one for your browser, two for your AI.</p>
       <div class="get-grid">
         <div class="get-card">
           <h3>Chrome extension: checks downloads first</h3>
@@ -156,12 +156,41 @@
           </ol>
         </div>
         <div class="get-card">
-          <h3>Claude Code guard: checks before your AI installs</h3>
-          <p>Pauses <code>git clone</code>, package installs and new skills in Claude Code until SafeRun has checked them. Needs <code>python3</code>.</p>
+          <h3>Claude Code: stops risky installs</h3>
+          <p>Before Claude runs <code>git clone</code>, a package install or a new skill, SafeRun checks it and blocks anything risky. Needs <code>python3</code> on your computer.</p>
           <pre class="cmd" id="plugin-cmd">/plugin marketplace add ffelixq/daytona_foil_t
 /plugin install saferun@saferun</pre>
           <button type="button" class="ghost" id="copy-plugin">Copy the commands</button> <span class="small" id="copy-note" role="status"></span>
-          <p class="small">Type them in Claude Code. Other AI apps can use the MCP connector: <a href="https://github.com/ffelixq/daytona_foil_t/tree/main/claude-plugin#mcp-connector-for-other-ai-apps" target="_blank" rel="noopener">set-up on GitHub</a>.</p>
+          <ol>
+            <li>Open Claude Code and paste the first line, then press Enter.</li>
+            <li>Paste the second line and press Enter. If it asks for the SafeRun address, keep the default.</li>
+            <li>If nothing changes, quit Claude Code and start it again.</li>
+            <li>Try it: ask Claude to run <code>curl -O https://daytonafoilt-production.up.railway.app/downloads/demo/sunny-weather.zip</code>. After about a minute you'll see "SafeRun blocked this command. Nothing was installed." with the evidence.</li>
+          </ol>
+        </div>
+        <div class="get-card">
+          <h3>Claude Desktop, Cursor and other AI apps</h3>
+          <p>Gives the AI a "check with SafeRun" tool. It advises, but can't block an install by itself. Needs Python 3.</p>
+          <a class="button" href="/downloads/saferun-mcp.zip" download>Download the connector (ZIP)</a>
+          <ol>
+            <li>Unzip it and keep the <code>saferun-mcp</code> folder somewhere permanent, such as your home folder.</li>
+            <li>Open the app's MCP settings. Claude Desktop: <b>Settings → Developer → Edit Config</b>. Cursor: <code>~/.cursor/mcp.json</code>.</li>
+            <li>Paste this, with the real path to <code>mcp_server.py</code> (on Windows, use <code>python</code>). If the file already lists other servers, add only the <code>"saferun"</code> entry inside <code>"mcpServers"</code> and keep the rest:</li>
+          </ol>
+          <pre class="cmd" id="mcp-cmd">{
+  "mcpServers": {
+    "saferun": {
+      "command": "python3",
+      "args": ["/full/path/to/saferun-mcp/mcp_server.py"]
+    }
+  }
+}</pre>
+          <button type="button" class="ghost" id="copy-mcp">Copy the settings</button> <span class="small" id="copy-mcp-note" role="status"></span>
+          <ol start="4">
+            <li>Quit the app completely and open it again.</li>
+            <li>Try it: ask "Check npm:left-pad with SafeRun before installing it."</li>
+          </ol>
+          <p class="small">These steps follow each app's own guide. We tested the connector on its own, but haven't tried it inside Claude Desktop or Cursor yet. ChatGPT isn't supported yet.</p>
         </div>
       </div>
     </section>

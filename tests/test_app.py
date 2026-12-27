@@ -200,3 +200,13 @@ def test_extension_download_unzips_to_one_loadable_folder(client):
     manifest = j.loads(z.read("saferun-extension/manifest.json"))
     for f in [manifest["background"]["service_worker"], *(manifest.get("icons") or {}).values()]:
         assert f"saferun-extension/{f}" in names
+
+
+def test_connector_download_has_the_server_and_its_client():
+    import io, zipfile
+    from fastapi.testclient import TestClient
+    from saferun.app import app
+    response = TestClient(app).get("/downloads/saferun-mcp.zip")
+    assert response.status_code == 200
+    names = set(zipfile.ZipFile(io.BytesIO(response.content)).namelist())
+    assert names == {"saferun-mcp/mcp_server.py", "saferun-mcp/client.py", "saferun-mcp/README.txt"}

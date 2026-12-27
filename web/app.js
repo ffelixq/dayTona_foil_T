@@ -963,7 +963,9 @@ route();
 loadConfig();
 
 // ---- Get SafeRun: copy the Claude Code install commands
-$("copy-plugin").onclick = async () => {
-  try { await navigator.clipboard.writeText($("plugin-cmd").textContent); $("copy-note").textContent = "Copied."; }
-  catch { $("copy-note").textContent = "Your browser blocked copying. Select the commands and copy them by hand."; }
-};
+for (const [button, source, note] of [["copy-plugin", "plugin-cmd", "copy-note"], ["copy-mcp", "mcp-cmd", "copy-mcp-note"]]) {
+  $(button).onclick = async () => {
+    try { await navigator.clipboard.writeText($(source).textContent); $(note).textContent = "Copied."; }
+    catch { $(note).textContent = "Your browser blocked copying. Select the text and copy it by hand."; }
+  };
+}
