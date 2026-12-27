@@ -362,6 +362,23 @@ async def demo_download(name: str) -> Response:
                     headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
 
 
+EXTENSION_DIR = Path(__file__).resolve().parents[1] / "extension"
+
+
+@app.get("/downloads/saferun-extension.zip")
+async def extension_download() -> Response:
+    """The Chrome extension as a ZIP that unzips to one folder for chrome://extensions > Load unpacked."""
+    if not (EXTENSION_DIR / "manifest.json").is_file():
+        raise HTTPException(404, "The extension isn't included on this server. Get it from the GitHub repository's extension folder.")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(EXTENSION_DIR.rglob("*")):
+            if path.is_file() and not path.name.startswith("."):
+                archive.write(path, f"saferun-extension/{path.relative_to(EXTENSION_DIR)}")
+    return Response(buffer.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="saferun-extension.zip"'})
+
+
 @app.get("/api/replays/{name}/events")
 async def replay_events(name: str, request: Request, speed: float = 1.0, after: int = -1) -> StreamingResponse:
     data = _replays().get(name) if REPLAY_NAME.match(name) else None

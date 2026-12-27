@@ -15,7 +15,8 @@ Both need a running SafeRun (see the [main README](../README.md)) and `python3` 
 Install it from inside Claude Code:
 
 ```
-/plugin install saferun --marketplace ffelixq/daytona_foil_t
+/plugin marketplace add ffelixq/daytona_foil_t
+/plugin install saferun@saferun
 ```
 
 It uses the public SafeRun at `https://daytonafoilt-production.up.railway.app` by default. Set the address to `http://localhost:8000` in the plugin's settings to use your own. SafeRun limits checks per hour by default; for your own use, set `SAFERUN_PER_IP_PER_HOUR=60` in its `.env`.

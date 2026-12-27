@@ -88,7 +88,8 @@ Open http://localhost:8000. Without keys, the page still plays the recorded runs
 **Claude Code guard (feature E):** with SafeRun running, type this in Claude Code, then see [claude-plugin/README.md](claude-plugin/README.md) for other AI apps and for what the guard can't see.
 
 ```
-/plugin install saferun --marketplace ffelixq/daytona_foil_t
+/plugin marketplace add ffelixq/daytona_foil_t
+/plugin install saferun@saferun
 ```
 
 Tests: `pytest -q` (184 tests, including a real `strace` run when available). `NODE_PATH=$(npm root -g) node tests/extension_failures.cjs` forces each failure on the Chrome extension in a real browser; it needs Playwright and a free port 8000.

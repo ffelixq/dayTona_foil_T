@@ -15,7 +15,7 @@
     <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path fill="#d8a468" d="M3 8h26v19H3z"/><path fill="#1459c7" d="M3 8h13v19H3z"/><path fill="#c8102e" d="M14.5 3h3v26h-3z"/></svg>
     <span>SafeRun</span>
   </a>
-  <span id="mode" class="mode"></span>
+  <span class="top-right"><span id="mode" class="mode"></span> <a class="get-link" href="/#get">Get the extension</a></span>
 </header>
 
 <main>
@@ -137,6 +137,32 @@
         <h2>Watch a recorded run</h2>
         <p>Real checks we saved earlier, played back at double speed. Nothing runs while you watch.</p>
         <div id="replay-list"></div>
+      </div>
+    </section>
+
+    <section class="get" id="get" aria-labelledby="get-h">
+      <h2 id="get-h">Get SafeRun</h2>
+      <p class="get-lede">Two free add-ons that use this site to check code automatically.</p>
+      <div class="get-grid">
+        <div class="get-card">
+          <h3>Chrome extension: checks downloads first</h3>
+          <p>Holds GitHub ZIP, npm and PyPI downloads until SafeRun has checked them, then shows the verdict.</p>
+          <a class="button" href="/downloads/saferun-extension.zip" download>Download the extension (ZIP)</a>
+          <ol>
+            <li>Unzip it. You get a folder called <code>saferun-extension</code>.</li>
+            <li>Open <code>chrome://extensions</code> and turn on <b>Developer mode</b> (top right).</li>
+            <li>Choose <b>Load unpacked</b> and pick the <code>saferun-extension</code> folder.</li>
+            <li>Try it: click "Test the browser extension with sunny-weather.zip" under the demos above.</li>
+          </ol>
+        </div>
+        <div class="get-card">
+          <h3>Claude Code guard: checks before your AI installs</h3>
+          <p>Pauses <code>git clone</code>, package installs and new skills in Claude Code until SafeRun has checked them. Needs <code>python3</code>.</p>
+          <pre class="cmd" id="plugin-cmd">/plugin marketplace add ffelixq/daytona_foil_t
+/plugin install saferun@saferun</pre>
+          <button type="button" class="ghost" id="copy-plugin">Copy the commands</button> <span class="small" id="copy-note" role="status"></span>
+          <p class="small">Type them in Claude Code. Other AI apps can use the MCP connector: <a href="https://github.com/ffelixq/daytona_foil_t/tree/main/claude-plugin#mcp-connector-for-other-ai-apps" target="_blank" rel="noopener">set-up on GitHub</a>.</p>
+        </div>
       </div>
     </section>
   </div>
