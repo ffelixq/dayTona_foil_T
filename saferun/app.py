@@ -385,7 +385,9 @@ CONNECTOR_README = """SafeRun connector for AI apps (MCP)
 Needs Python 3 (python3 on Mac and Linux, python on Windows). Nothing else to install.
 
 1. Keep this folder somewhere permanent, for example your home folder.
-2. Add this to your app's MCP settings, with the real path to mcp_server.py:
+2. Add this to your app's MCP settings, with the real path to mcp_server.py.
+   If the file already lists other servers, add only the "saferun" entry
+   inside "mcpServers" and keep the rest:
    Claude Desktop: Settings > Developer > Edit Config
    Cursor: ~/.cursor/mcp.json
 
@@ -401,6 +403,7 @@ Needs Python 3 (python3 on Mac and Linux, python on Windows). Nothing else to in
 3. Quit the app completely and open it again.
 4. Try it: ask "Check npm:left-pad with SafeRun before installing it."
 
+Not yet tried inside Claude Desktop or Cursor; these steps follow their guides.
 The AI decides when to call SafeRun, and it can't stop an install by itself.
 To have installs blocked until they are checked, use the Claude Code guard.
 """

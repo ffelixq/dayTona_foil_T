@@ -175,7 +175,7 @@
           <ol>
             <li>Unzip it and keep the <code>saferun-mcp</code> folder somewhere permanent, such as your home folder.</li>
             <li>Open the app's MCP settings. Claude Desktop: <b>Settings → Developer → Edit Config</b>. Cursor: <code>~/.cursor/mcp.json</code>.</li>
-            <li>Paste this, with the real path to <code>mcp_server.py</code> (on Windows, use <code>python</code>):</li>
+            <li>Paste this, with the real path to <code>mcp_server.py</code> (on Windows, use <code>python</code>). If the file already lists other servers, add only the <code>"saferun"</code> entry inside <code>"mcpServers"</code> and keep the rest:</li>
           </ol>
           <pre class="cmd" id="mcp-cmd">{
   "mcpServers": {
@@ -190,7 +190,7 @@
             <li>Quit the app completely and open it again.</li>
             <li>Try it: ask "Check npm:left-pad with SafeRun before installing it."</li>
           </ol>
-          <p class="small">These app steps follow each app's own guide; we tested the connector itself, not inside every app. ChatGPT isn't supported yet.</p>
+          <p class="small">These steps follow each app's own guide. We tested the connector on its own, but haven't tried it inside Claude Desktop or Cursor yet. ChatGPT isn't supported yet.</p>
         </div>
       </div>
     </section>
